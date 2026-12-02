@@ -240,4 +240,25 @@ We welcome contributions and questions from the community!
 - **Contribute Code**: Interested in contributing? Open a [pull request](https://github.com/virtual-twin/tvboptim/pulls) on GitHub
 
 
+## Citation
+
+If you use TVB-Optim in your research, please cite:
+
+> Pille, M., Martin, L., Richter, E., Perdikis, D., Schirner, M. & Ritter, P.
+> Fast and easy whole-brain network model parameter estimation with automatic
+> differentiation. *Commun. AI Comput.* **1**, 28 (2026).
+> [https://doi.org/10.1038/s44488-026-00026-8](https://doi.org/10.1038/s44488-026-00026-8)
+
+```bibtex
+@article{pille2026tvboptim,
+  title={Fast and easy whole-brain network model parameter estimation with automatic differentiation},
+  author={Pille, Marius and Martin, Leon and Richter, Emilius and Perdikis, Dionysios and Schirner, Michael and Ritter, Petra},
+  journal={Communications AI \& Computing},
+  volume={1},
+  pages={28},
+  year={2026},
+  doi={10.1038/s44488-026-00026-8}
+}
+```
+
 Copyright © 2026 Charité Universitätsmedizin Berlin

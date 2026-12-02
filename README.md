@@ -9,6 +9,7 @@
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![PyPI version](https://img.shields.io/pypi/v/tvboptim.svg)](https://pypi.org/project/tvboptim/)
 [![Documentation](https://img.shields.io/badge/docs-online-brightgreen.svg)](https://virtual-twin.github.io/tvboptim)
+[![Paper](https://img.shields.io/badge/DOI-10.1038%2Fs44488--026--00026--8-blue.svg)](https://doi.org/10.1038/s44488-026-00026-8)
 <!-- [![Downloads](https://img.shields.io/pypi/dm/tvboptim.svg)](https://pypi.org/project/tvboptim/) -->
 <!-- [![codecov](https://codecov.io/gh/virtual-twin/tvboptim/branch/main/graph/badge.svg)](https://codecov.io/gh/virtual-twin/tvboptim) -->
 
@@ -162,13 +163,20 @@ We welcome contributions and questions from the community!
 
 If you use TVB-Optim in your research, please cite:
 
+> Pille, M., Martin, L., Richter, E., Perdikis, D., Schirner, M. & Ritter, P.
+> Fast and easy whole-brain network model parameter estimation with automatic
+> differentiation. *Commun. AI Comput.* **1**, 28 (2026).
+> https://doi.org/10.1038/s44488-026-00026-8
+
 ```bibtex
-@article{2025tvboptim,
-  title={Fast and Easy Whole-Brain Network Model Parameter Estimation with Automatic Differentiation},
+@article{pille2026tvboptim,
+  title={Fast and easy whole-brain network model parameter estimation with automatic differentiation},
   author={Pille, Marius and Martin, Leon and Richter, Emilius and Perdikis, Dionysios and Schirner, Michael and Ritter, Petra},
-  journal={bioRxiv},
-  year={2025},
-  doi={10.1101/2025.11.18.689003}
+  journal={Communications AI \& Computing},
+  volume={1},
+  pages={28},
+  year={2026},
+  doi={10.1038/s44488-026-00026-8}
 }
 ```
 

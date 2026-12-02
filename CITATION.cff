@@ -1,0 +1,41 @@
+cff-version: 1.2.0
+message: "If you use TVB-Optim in your research, please cite the article below."
+title: "TVB-Optim"
+type: software
+authors:
+  - family-names: Pille
+    given-names: Marius
+  - family-names: Martin
+    given-names: Leon
+  - family-names: Richter
+    given-names: Emilius
+  - family-names: Perdikis
+    given-names: Dionysios
+  - family-names: Schirner
+    given-names: Michael
+  - family-names: Ritter
+    given-names: Petra
+repository-code: "https://github.com/virtual-twin/tvboptim"
+url: "https://virtual-twin.github.io/tvboptim"
+license: EUPL-1.2
+preferred-citation:
+  type: article
+  title: "Fast and easy whole-brain network model parameter estimation with automatic differentiation"
+  authors:
+    - family-names: Pille
+      given-names: Marius
+    - family-names: Martin
+      given-names: Leon
+    - family-names: Richter
+      given-names: Emilius
+    - family-names: Perdikis
+      given-names: Dionysios
+    - family-names: Schirner
+      given-names: Michael
+    - family-names: Ritter
+      given-names: Petra
+  journal: "Communications AI & Computing"
+  volume: 1
+  start: 28
+  year: 2026
+  doi: "10.1038/s44488-026-00026-8"
