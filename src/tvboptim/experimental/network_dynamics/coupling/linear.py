@@ -50,6 +50,8 @@ class LinearCoupling(InstantaneousCoupling):
 
     N_OUTPUT_STATES = PER_SOURCE
     DEFAULT_PARAMS = Bunch(G=1.0, b=0.0)
+    PRE_PER_SOURCE = True
+    PRE_PARAMS = ()
 
     # No pre() override: the default identity runs on source-node messages.
 
@@ -104,6 +106,8 @@ class SumLinearCoupling(LinearCoupling):
     """
 
     N_OUTPUT_STATES = 1
+    PRE_PER_SOURCE = True
+    PRE_PARAMS = ()
 
     def pre(
         self, incoming_states: jnp.ndarray, local_states: jnp.ndarray, params: Bunch
@@ -255,6 +259,8 @@ class SigmoidCoupling(InstantaneousCoupling):
 
     N_OUTPUT_STATES = PER_SOURCE
     DEFAULT_PARAMS = Bunch(G=1.0, a=1.0, b=0.0, slope=1.0, midpoint=0.0)
+    PRE_PER_SOURCE = True
+    PRE_PARAMS = ()
 
     def post(
         self, summed_inputs: jnp.ndarray, local_states: jnp.ndarray, params: Bunch
@@ -307,6 +313,8 @@ class TanhCoupling(InstantaneousCoupling):
 
     N_OUTPUT_STATES = PER_SOURCE
     DEFAULT_PARAMS = Bunch(G=0.5, scale=2.0)
+    PRE_PER_SOURCE = True
+    PRE_PARAMS = ()
 
     def post(
         self, summed_inputs: jnp.ndarray, local_states: jnp.ndarray, params: Bunch
@@ -357,6 +365,8 @@ class DelayedLinearCoupling(DelayedCoupling):
 
     N_OUTPUT_STATES = PER_SOURCE
     DEFAULT_PARAMS = Bunch(G=1.0, b=0.0)
+    PRE_PER_SOURCE = True
+    PRE_PARAMS = ()
 
     def post(
         self, summed_inputs: jnp.ndarray, local_states: jnp.ndarray, params: Bunch
@@ -399,6 +409,8 @@ class DelayedSumLinearCoupling(DelayedLinearCoupling):
     """
 
     N_OUTPUT_STATES = 1
+    PRE_PER_SOURCE = True
+    PRE_PARAMS = ()
 
     def pre(
         self, delayed_states: jnp.ndarray, local_states: jnp.ndarray, params: Bunch
@@ -503,6 +515,8 @@ class DelayedSigmoidCoupling(DelayedCoupling):
 
     N_OUTPUT_STATES = PER_SOURCE
     DEFAULT_PARAMS = Bunch(G=1.0, slope=1.0, midpoint=0.0)
+    PRE_PER_SOURCE = True
+    PRE_PARAMS = ()
 
     def post(
         self, summed_inputs: jnp.ndarray, local_states: jnp.ndarray, params: Bunch

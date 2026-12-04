@@ -221,12 +221,37 @@ A custom coupling whose `pre()` combines states sets `N_OUTPUT_STATES` to the nu
 
 The framework selects the scalable transport representation from the coupling contract:
 
-- Incoming-only instantaneous coupling without edge parameters transforms one value per source node. Dense graphs reduce with `messages @ weights.T`; sparse graphs gather source values at stored edges and reduce by target.
-- Delays, target-local operands (`PRE_USES_LOCAL = True`), or declared `EDGE_PARAMS` require an aligned message per connection. Sparse graphs execute these as `[channels, E]`, while dense graphs use `[channels, N_target, N_source]`.
+- Incoming-only instantaneous coupling without edge parameters transforms one value per source node. Dense graphs reduce with `messages @ weights.T`; sparse graphs gather the transformed source values at stored edges and reduce by target.
+- Delays, target-local operands (`PRE_USES_LOCAL = True`), declared `EDGE_PARAMS`, or a parameter shaped for the edge grid require an aligned message per connection. Sparse graphs execute these as `[channels, E]`, while dense graphs use `[channels, N_target, N_source]`.
+
+Parameters of `pre()` broadcast against the messages: on dense graphs a scalar or a per-source `[N]` array keeps the node path, a per-target `[N, 1]` array selects the edge path; on sparse graphs a 1-D parameter is read per stored edge (`[E]`), so only scalars keep the node path. Only the parameters listed in `PRE_PARAMS` count (all parameters if undeclared), so a gain used by `post()` may have any shape.
+
+A delayed coupling with `PRE_PER_SOURCE = True` stores `pre(s)` in its history instead of `s`, so `pre()` runs once per source and step rather than once per connection, also in gradients. The flag promises that `pre()` acts on each source value independently and has a finite derivative at any value, since it is also applied to history rows that are never read. All built-ins whose `pre()` reads only the source declare both attributes; a subclass that overrides `pre()` must declare them again:
+
+```python
+class MySigmoid(DelayedCoupling):
+    PRE_PER_SOURCE = True
+    PRE_PARAMS = ("r",)  # parameters pre() reads
+```
 
 The `pre()` body is identical in every case: it performs only elementwise math on operands the framework has already aligned. Do not add `[:, :, None]` or `[None, :, :]` reshapes. Incoming-only `pre()` receives `local=None`; `post()` continues to receive node-shaped local states.
 
 `LinearCoupling` now uses the optimized incoming-only path directly. `FastLinearCoupling` is a deprecated compatibility wrapper that maps its historical `local_states=...` spelling to `LinearCoupling(source=...)`; new code should use `LinearCoupling`.
+
+## Separable target-dependent `pre()`
+
+A `pre()` that reads the target state but separates as $\text{pre}(s_j, x_i) = \sum_k a_k(s_j)\, b_k(x_i)$ can keep the node path by declaring both sides, as `KuramotoCoupling` and `DelayedKuramotoCoupling` do:
+
+```python
+    def pre_source(self, incoming_states, params):  # a_k(s_j), once per source
+        return jnp.concatenate([jnp.sin(incoming_states), jnp.cos(incoming_states)])
+
+    def pre_target(self, summed_sources, local_states, params):  # sum_k b_k(x_i) S_k
+        S, C = jnp.split(summed_sources, 2)
+        return jnp.cos(local_states) * S - jnp.sin(local_states) * C
+```
+
+`pre()` stays the reference and is used where the split does not apply (non-scalar `PRE_PARAMS`, or a subclass that overrides `pre()` without restating both methods). The split subtracts weighted sums instead of per-connection terms, so it loses precision where they cancel: at Kuramoto synchrony it leaves rounding of order `eps * sum_j w_ij` instead of exact zero.
 
 ## Custom `pre()` migration and edge parameters
 

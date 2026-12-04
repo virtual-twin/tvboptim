@@ -65,6 +65,11 @@ def _get_n_states(state_idx) -> int:
 # ============================================================================
 
 
+def _defining_class(cls: type, name: str) -> type:
+    """First class in ``cls``'s MRO whose own namespace defines ``name``."""
+    return next(c for c in cls.__mro__ if name in vars(c))
+
+
 class AbstractCoupling(ABC):
     """Ultra-minimal interface for completely custom coupling implementations.
 
@@ -309,6 +314,15 @@ class PrePostCoupling(AbstractCoupling):
 
     PRE_USES_LOCAL = False
     EDGE_PARAMS: tuple[str, ...] = ()
+    # Declares that ``pre`` acts on each source value independently and has a
+    # finite derivative at any value. Delayed couplings then store ``pre(s)``
+    # in their history instead of ``s``. Counts only on the class that defines
+    # ``pre`` or a subclass of it.
+    PRE_PER_SOURCE: bool = False
+    # Names of the parameters ``pre`` reads (None: every parameter counts).
+    # Decides whether a parameter's shape keeps the per-source path. Same
+    # ownership rule as PRE_PER_SOURCE.
+    PRE_PARAMS: Optional[tuple[str, ...]] = None
 
     # ========================================================================
     # Shared Helper Methods
@@ -389,11 +403,131 @@ class PrePostCoupling(AbstractCoupling):
             pre_params[name] = value
         return pre_params
 
+    def _declared_for_pre(self, name: str) -> bool:
+        """Whether class attribute ``name`` is declared for the current
+        ``pre``: on the class that defines ``pre`` or a subclass of it."""
+        cls = type(self)
+        return issubclass(_defining_class(cls, name), _defining_class(cls, "pre"))
+
+    def _pre_param_names(self) -> tuple:
+        """Parameters that decide the path: ``PRE_PARAMS`` when declared for
+        the current ``pre``, else every parameter."""
+        if self.PRE_PARAMS is None or not self._declared_for_pre("PRE_PARAMS"):
+            return tuple(self.params)
+        return tuple(self.PRE_PARAMS)
+
+    def _pre_declared_per_source(self) -> bool:
+        """Whether the coupling opts in to storing ``pre(s)``: a declared
+        ``PRE_PER_SOURCE`` or a separable ``pre_source``/``pre_target``."""
+        return self._pre_separable() or (
+            self.PRE_PER_SOURCE and self._declared_for_pre("PRE_PER_SOURCE")
+        )
+
+    def _pre_per_source(self, params: Bunch, sparse: bool) -> bool:
+        """Whether ``pre`` can run once per source value, before the messages
+        are spread to edges.
+
+        By the ``pre`` contract (elementwise over the message axes), this holds
+        unless ``pre`` reads the target state (``PRE_USES_LOCAL``, unless it
+        declares a separable ``pre_source``/``pre_target``) or per-edge inputs
+        (``EDGE_PARAMS``), or a parameter in ``PRE_PARAMS`` (all parameters
+        when undeclared) is shaped for the edge layout: on dense graphs more
+        than one dimension (``(N,)`` is per source, a per-target ``(N, 1)``
+        needs the edge grid); on sparse graphs, and for a split, anything but
+        a scalar (a sparse 1-D parameter is read per edge, ``[E]``; a split
+        reads its parameters on both sides). Per-source paths evaluate ``pre``
+        N times per step instead of once per edge: the instantaneous node
+        path and the history of messages.
+        """
+        split = self._pre_separable()
+        if self.EDGE_PARAMS or (self.PRE_USES_LOCAL and not split):
+            return False
+        for name in self._pre_param_names():
+            for leaf in jax.tree.leaves(params.get(name)):
+                if jnp.ndim(leaf) > 1 or ((sparse or split) and jnp.size(leaf) != 1):
+                    return False
+        return True
+
+    def _validate_pre_param_declarations(self) -> None:
+        """Check ``PRE_PARAMS`` names before tracing."""
+        if self.PRE_PARAMS is None:
+            return
+        names = self.PRE_PARAMS
+        if (
+            not isinstance(names, tuple)
+            or len(set(names)) != len(names)
+            or not all(isinstance(n, str) for n in names)
+        ):
+            raise ValueError(
+                f"{type(self).__name__}.PRE_PARAMS must be a tuple of unique strings"
+            )
+        missing = [n for n in names if n not in self.params]
+        if missing:
+            raise ValueError(
+                f"{type(self).__name__}.PRE_PARAMS declares {missing}, but "
+                "those parameters do not exist"
+            )
+
+    def _validate_split_pre(self, n_incoming, n_local, n_target, dtype, n_out):
+        """Check that ``pre_target(pre_source(s))`` returns node-shaped output."""
+        params = jax.tree.map(
+            lambda v: jax.ShapeDtypeStruct(jnp.shape(v), jnp.asarray(v).dtype),
+            self.params,
+        )
+        incoming = jax.ShapeDtypeStruct((n_incoming, n_target), dtype)
+        local = jax.ShapeDtypeStruct((n_local, n_target), dtype)
+
+        def split(s, x, p):
+            return self.pre_target(self.pre_source(s, p), x, p)
+
+        result = jax.eval_shape(split, incoming, local, params)
+        if tuple(result.shape) != (n_out, n_target):
+            raise ValueError(
+                f"{type(self).__name__}.pre_target(pre_source(...)) returned shape "
+                f"{tuple(result.shape)}; expected {(n_out, n_target)}"
+            )
+
+    def _pre_separable(self) -> bool:
+        """Whether the coupling declares ``pre_source`` and ``pre_target`` for
+        its ``pre``: both overridden, and not inherited from above the class
+        that defines ``pre`` (a subclass that changes ``pre`` must restate
+        the split)."""
+
+        cls = type(self)
+        return all(
+            _defining_class(cls, name) is not PrePostCoupling
+            and self._declared_for_pre(name)
+            for name in ("pre_source", "pre_target")
+        )
+
+    def _pre_split(self, params: Bunch, sparse: bool) -> bool:
+        """Whether this solve uses the split ``pre_source`` / ``pre_target``."""
+        return self._pre_separable() and self._pre_per_source(params, sparse)
+
+    def _source_messages(self, signal: jnp.ndarray, params: Bunch) -> jnp.ndarray:
+        """Per-source messages ``[K, *M]`` (requires ``_pre_per_source``)."""
+        if self._pre_separable():
+            return self.pre_source(signal, params)
+        return self.pre(signal, None, params)
+
+    def _finish_summed(
+        self,
+        summed: jnp.ndarray,
+        local_states: jnp.ndarray,
+        params: Bunch,
+        sparse: bool,
+    ) -> jnp.ndarray:
+        """``pre_target`` on reduced split messages, else unchanged."""
+        if self._pre_split(params, sparse):
+            return self.pre_target(summed, local_states, params)
+        return summed
+
     def _validate_pre_contract(self, graph, incoming_idx, local_idx, dtype) -> None:
         """Probe ``pre`` with exact abstract execution shapes and no allocation."""
         from ..graph.sparse import SparseGraph
 
         self._validate_edge_param_declarations(graph)
+        self._validate_pre_param_declarations()
 
         n_incoming = _get_n_states(incoming_idx)
         n_local = _get_n_states(local_idx)
@@ -406,7 +540,11 @@ class PrePostCoupling(AbstractCoupling):
         n_target, n_source = graph.weights.shape
         is_sparse = isinstance(graph, SparseGraph)
         is_delayed = isinstance(self, DelayedCoupling)
-        uses_edge_path = is_delayed or self.PRE_USES_LOCAL or bool(self.EDGE_PARAMS)
+        uses_edge_path = (
+            is_delayed
+            or self.PRE_USES_LOCAL
+            or not self._pre_per_source(self.params, is_sparse)
+        )
         if uses_edge_path:
             message_shape = (graph.nnz,) if is_sparse else (n_target, n_source)
         else:
@@ -443,6 +581,8 @@ class PrePostCoupling(AbstractCoupling):
         expected = (n_out, *message_shape)
         actual = tuple(getattr(result, "shape", ()))
         if actual == expected:
+            if self._pre_split(self.params, is_sparse):
+                self._validate_split_pre(n_incoming, n_local, n_target, dtype, n_out)
             return
         name = self.__class__.__name__
         if len(actual) == len(expected) and actual[1:] == tuple(message_shape):
@@ -614,6 +754,41 @@ class PrePostCoupling(AbstractCoupling):
         """
         return incoming_states
 
+    def pre_source(self, incoming_states: jnp.ndarray, params: Bunch) -> jnp.ndarray:
+        """Source factors of a separable ``pre`` (optional, with ``pre_target``).
+
+        A ``pre`` that reads the target state but separates as
+        ``pre(s_j, x_i) = sum_k a_k(s_j) b_k(x_i)`` can declare its source
+        factors here and the target side in ``pre_target``. The coupling then
+        evaluates the source factors once per source value, as for a
+        source-only ``pre`` (node path, history of messages).
+        ``pre`` stays the reference definition.
+
+        Args:
+            incoming_states: Source values ``[n_incoming, *M]``.
+            params: Coupling parameters.
+
+        Returns:
+            Source factors ``[K, *M]``.
+        """
+        raise NotImplementedError
+
+    def pre_target(
+        self, summed_sources: jnp.ndarray, local_states: jnp.ndarray, params: Bunch
+    ) -> jnp.ndarray:
+        """Target side of a separable ``pre`` (optional, with ``pre_source``).
+
+        Args:
+            summed_sources: Weighted sums of the source factors over incoming
+                connections, ``[K, n_nodes]``.
+            local_states: Target states ``[n_local, n_nodes]``.
+            params: Coupling parameters.
+
+        Returns:
+            ``sum_j w_ij pre(s_j, x_i)`` as ``[n_output_channels, n_nodes]``.
+        """
+        raise NotImplementedError
+
     @abstractmethod
     def post(
         self, summed_inputs: jnp.ndarray, local_states: jnp.ndarray, params: Bunch
@@ -697,14 +872,20 @@ class InstantaneousCoupling(PrePostCoupling):
         from ..graph.sparse import SparseGraph
         from .transport import _aggregate_nodes, _reduce_edges
 
-        uses_edge_messages = self.PRE_USES_LOCAL or bool(self.EDGE_PARAMS)
         source_mask = coupling_data.get("_source_mask")
         pre_params = (
             self._build_pre_params(coupling_data, params)
             if self.EDGE_PARAMS
             else params
         )
+        sparse = isinstance(graph, SparseGraph)
+        per_source = self._pre_per_source(params, sparse)
 
+        if per_source:
+            # pre once per source value, then transport (W @ m, or an edge gather).
+            messages = self._source_messages(incoming_states, pre_params)
+            if source_mask is not None:
+                messages = messages * source_mask[None, :]
         if isinstance(graph, SparseGraph):
             topology = coupling_data.get("_prepared_topology")
             if topology is None:
@@ -717,18 +898,25 @@ class InstantaneousCoupling(PrePostCoupling):
                 source_e = topology.source_e
                 n_target = topology.n_target
 
-            source_messages = incoming_states[:, source_e]
-            target_messages = local_states[:, target_e] if self.PRE_USES_LOCAL else None
-            messages = self.pre(source_messages, target_messages, pre_params)
-            if source_mask is not None:
-                messages = messages * source_mask[source_e][None, :]
+            if per_source:
+                edge_messages = messages[:, source_e]
+            else:
+                source_messages = incoming_states[:, source_e]
+                target_messages = (
+                    local_states[:, target_e] if self.PRE_USES_LOCAL else None
+                )
+                edge_messages = self.pre(source_messages, target_messages, pre_params)
+                if source_mask is not None:
+                    edge_messages = edge_messages * source_mask[source_e][None, :]
             summed = _reduce_edges(
-                messages,
+                edge_messages,
                 graph.weights.data,
                 target_e,
                 n_target,
             )
-        elif uses_edge_messages:
+        elif per_source:
+            summed = _aggregate_nodes(messages, graph.weights)
+        else:
             n_target, n_source = graph.weights.shape
             source_messages = jnp.broadcast_to(
                 incoming_states[:, None, :],
@@ -739,12 +927,8 @@ class InstantaneousCoupling(PrePostCoupling):
             if source_mask is not None:
                 messages = messages * source_mask[None, None, :]
             summed = jnp.sum(messages * graph.weights[None, :, :], axis=-1)
-        else:
-            messages = self.pre(incoming_states, None, pre_params)
-            if source_mask is not None:
-                messages = messages * source_mask[None, :]
-            summed = _aggregate_nodes(messages, graph.weights)
 
+        summed = self._finish_summed(summed, local_states, params, sparse)
         return self.post(summed, local_states, params)
 
     def compute(
@@ -1312,6 +1496,96 @@ class DelayedCoupling(PrePostCoupling):
     ) -> jnp.ndarray:
         """Transport delayed canonical signals from a prepared route history."""
         from ..graph.sparse import SparseGraph
+
+        summed = self._summed_from_history(
+            local_states, coupling_data, coupling_state, params, graph
+        )
+        summed = self._finish_summed(
+            summed, local_states, params, isinstance(graph, SparseGraph)
+        )
+        return self.post(summed, local_states, params)
+
+    def _transmitted(self, coupling_data: Bunch, new_state: jnp.ndarray) -> jnp.ndarray:
+        """Signal this coupling writes into its history after a step: the
+        source states, or their messages ``pre(s)`` when the solve stores
+        messages (``_store_messages``)."""
+        signal = new_state[coupling_data.incoming_indices]
+        if coupling_data.get("stores_messages", False):
+            return self._pre_on_rows(signal, coupling_data.message_params)
+        return signal
+
+    def _pre_on_rows(self, rows: jnp.ndarray, params: Bunch) -> jnp.ndarray:
+        """Per-source messages of history rows ``[..., Q, N]`` (channels on
+        axis -2)."""
+        out = self._source_messages(jnp.moveaxis(rows, -2, 0), params)
+        return jnp.moveaxis(out, 0, -2)
+
+    # Methods that read or write the history. An override may handle raw
+    # source states, so storing messages requires the standard ones.
+    _HISTORY_IO = (
+        "compute",
+        "_compute_from_history",
+        "_summed_from_history",
+        "update_state",
+        "_update_history_from_signal",
+        "_transmitted",
+    )
+
+    def _store_messages(
+        self,
+        coupling_data: Bunch,
+        coupling_state: Bunch,
+        params: Bunch,
+        graph: AbstractGraph,
+    ) -> Tuple[Bunch, Bunch]:
+        """Switch a prepared coupling to storing ``pre(s)`` instead of ``s``.
+
+        Applies when the coupling opts in (``PRE_PER_SOURCE`` or a separable
+        ``pre_source``/``pre_target``), keeps the standard history methods,
+        the parameter shapes allow the per-source path (``_pre_per_source``)
+        and the read does not interpolate. Storing the messages gives the same
+        coupling while evaluating ``pre`` once per source and step instead of
+        once per edge, and its derivative likewise in every gradient method.
+        ``pre`` is evaluated on every stored row, also rows the simulation
+        never reads, hence the opt-in (finite derivatives on any value). The
+        history is transformed once per solve, so ``config.initial_state``
+        keeps the source states and its gradients flow through ``pre``.
+        Returns the loop's ``(coupling_data, coupling_state)``, unchanged when
+        not applicable.
+        """
+        from ..graph.sparse import SparseGraph
+
+        standard_io = all(
+            getattr(type(self), m) is getattr(DelayedCoupling, m)
+            for m in self._HISTORY_IO
+        )
+        if not (
+            self._pre_declared_per_source()
+            and standard_io
+            and not self._interpolating
+            # Preallocated padding rows are not states; pre on them could
+            # give non-finite derivatives that reach the gradient.
+            and self.buffer_strategy != "preallocated"
+            and self._pre_per_source(params, isinstance(graph, SparseGraph))
+        ):
+            return coupling_data, coupling_state
+        data = Bunch(coupling_data)
+        data.stores_messages = True
+        data.message_params = params
+        state = Bunch(coupling_state)
+        state.history = self._pre_on_rows(coupling_state.history, params)
+        return data, state
+
+    def _summed_from_history(
+        self,
+        local_states: jnp.ndarray,
+        coupling_data: Bunch,
+        coupling_state: Bunch,
+        params: Bunch,
+        graph: AbstractGraph,
+    ) -> jnp.ndarray:
+        """Gather, ``pre``, mask and reduce delayed signals, before ``post``."""
+        from ..graph.sparse import SparseGraph
         from .transport import (
             _gather_history,
             _interpolate_history,
@@ -1384,7 +1658,12 @@ class DelayedCoupling(PrePostCoupling):
                     source_e,
                 )
             target_states = local_states[:, target_e] if self.PRE_USES_LOCAL else None
-            messages = self.pre(delayed_states, target_states, pre_params)
+            if coupling_data.get("stores_messages", False):
+                messages = delayed_states
+            elif self._pre_split(params, sparse=True):
+                messages = self.pre_source(delayed_states, pre_params)
+            else:
+                messages = self.pre(delayed_states, target_states, pre_params)
             if source_mask is not None:
                 messages = messages * source_mask[source_e][None, :]
             summed = _reduce_edges(
@@ -1410,13 +1689,17 @@ class DelayedCoupling(PrePostCoupling):
                     source,
                 )
             target_states = local_states[:, :, None] if self.PRE_USES_LOCAL else None
-            messages = self.pre(delayed_states, target_states, pre_params)
+            if coupling_data.get("stores_messages", False):
+                messages = delayed_states
+            elif self._pre_split(params, sparse=False):
+                messages = self.pre_source(delayed_states, pre_params)
+            else:
+                messages = self.pre(delayed_states, target_states, pre_params)
             if source_mask is not None:
                 messages = messages * source_mask[None, None, :]
             summed = jnp.sum(messages * graph.weights[None, :, :], axis=-1)
 
-        # Apply post-transform
-        return self.post(summed, local_states, params)
+        return summed
 
     def update_state(
         self, coupling_data: Bunch, coupling_state: Bunch, new_state: jnp.ndarray
@@ -1431,7 +1714,7 @@ class DelayedCoupling(PrePostCoupling):
         Returns:
             New Bunch with updated history buffer (and write_idx for non-roll)
         """
-        new_incoming_states = new_state[coupling_data.incoming_indices]
+        new_incoming_states = self._transmitted(coupling_data, new_state)
         return self._update_history_from_signal(
             coupling_data, coupling_state, new_incoming_states
         )
