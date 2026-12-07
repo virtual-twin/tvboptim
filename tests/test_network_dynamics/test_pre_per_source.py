@@ -425,6 +425,7 @@ def test_which_delayed_couplings_store_messages(coupling, stores):
         Bunch(history=jnp.ones((3, 2, N_NODES))),
         coupling.params,
         _graph("dense", delayed=True),
+        truncated=False,
     )
     assert data.get("stores_messages", False) == stores
 
@@ -482,7 +483,11 @@ WRITERS = [_RawWriter, _DoublingSignalWriter]
 def test_message_history_requires_standard_io_and_layout(coupling):
     graph = _graph("sparse", delayed=True)
     data, _ = coupling._store_messages(
-        Bunch(), Bunch(history=jnp.ones((3, 2, N_NODES))), coupling.params, graph
+        Bunch(),
+        Bunch(history=jnp.ones((3, 2, N_NODES))),
+        coupling.params,
+        graph,
+        truncated=False,
     )
     assert not data.get("stores_messages", False)
 
@@ -793,3 +798,78 @@ def test_zero_delay_matches_instantaneous(case, graph_kind):
         rtol=1e-11,
         atol=1e-13,
     )
+
+
+# ---------------------------------------------------------------------------
+# Review regressions (2026-12-04)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("horizon", [1, 3])
+@pytest.mark.parametrize("case", DELAYED_CASES, ids=[c[0] for c in DELAYED_CASES])
+def test_truncated_gradient_unchanged_by_storing(case, horizon, monkeypatch):
+    """With a gradient horizon, ``pre``'s parameters must keep their gradient:
+    a message stored in an earlier window would carry the parameter dependence
+    across the cut."""
+    from tvboptim.experimental.network_dynamics import prepare
+    from tvboptim.experimental.network_dynamics.solvers import Heun
+
+    _, dynamics_cls, make_coupling = case
+    graph = _graph("dense", delayed=True)
+
+    def run(store):
+        _set_storing(monkeypatch, store)
+        network = Network(dynamics_cls(), {"delayed": make_coupling()}, graph)
+        f, config = prepare(network, Heun(grad_horizon=horizon), t0=0.0, t1=2.0, dt=DT)
+        return _float_grads(f, config)
+
+    ys_read, grads_read = run(False)
+    ys_store, grads_store = run(True)
+    np.testing.assert_allclose(np.asarray(ys_store), np.asarray(ys_read), rtol=1e-12)
+    for a, b in zip(grads_store, grads_read):
+        np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-10, atol=1e-12)
+
+
+class _SqrtInstant(LinearCoupling):
+    """Custom ``pre`` with an infinite derivative at 0, no declaration."""
+
+    def pre(self, incoming_states, local_states, params):
+        return jnp.sqrt(incoming_states)
+
+
+def test_sparse_undeclared_pre_skips_nodes_without_edges():
+    """Sparse graphs evaluate an undeclared ``pre`` only on the stored edges:
+    a node without outgoing edges at a value where ``pre'`` is infinite must
+    not turn its gradient into NaN."""
+    weights = _weights().at[:, 0].set(0.0)  # node 0 sends nothing
+    graph = SparseGraph.from_dense(DenseGraph(weights), threshold=0.0)
+    coupling = _SqrtInstant(source="x")
+    data, coupling_state, _ = _prepared(coupling, Linear(), graph, "instant")
+    state = jnp.full((1, N_NODES), 2.0).at[0, 0].set(0.0)
+
+    def total(st):
+        return jnp.sum(
+            coupling.compute(0.0, st, data, coupling_state, coupling.params, graph)
+        )
+
+    grad = jax.grad(total)(state)
+    assert np.all(np.isfinite(np.asarray(grad)))
+    assert float(grad[0, 0]) == 0.0
+
+
+def test_pre_params_of_parent_not_validated_for_new_pre():
+    """A subclass that replaces ``pre`` does not inherit ``PRE_PARAMS``, so the
+    parent's names must not be validated against its parameters."""
+    from tvboptim.experimental.network_dynamics import prepare
+    from tvboptim.experimental.network_dynamics.solvers import Heun
+
+    class Gain(DelayedSigmoidalJansenRit):
+        DEFAULT_PARAMS = Bunch(G=1.0)
+
+        def pre(self, delayed_states, local_states, params):
+            return jnp.tanh(delayed_states[:1] - delayed_states[1:2])
+
+    coupling = Gain(source=["y1", "y2"])
+    assert coupling._pre_param_names() == ("G",)
+    network = Network(JansenRit(), {"delayed": coupling}, _graph("dense", True))
+    prepare(network, Heun(), t0=0.0, t1=DT, dt=DT)

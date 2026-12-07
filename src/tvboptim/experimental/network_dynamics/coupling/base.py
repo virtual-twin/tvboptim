@@ -318,11 +318,13 @@ class PrePostCoupling(AbstractCoupling):
     # finite derivative at any value. Delayed couplings then store ``pre(s)``
     # in their history instead of ``s``. Counts only on the class that defines
     # ``pre`` or a subclass of it.
-    PRE_PER_SOURCE: bool = False
+    # The identity ``pre`` below qualifies; a subclass that overrides ``pre``
+    # does not inherit the declaration.
+    PRE_PER_SOURCE: bool = True
     # Names of the parameters ``pre`` reads (None: every parameter counts).
     # Decides whether a parameter's shape keeps the per-source path. Same
     # ownership rule as PRE_PER_SOURCE.
-    PRE_PARAMS: Optional[tuple[str, ...]] = None
+    PRE_PARAMS: Optional[tuple[str, ...]] = ()
 
     # ========================================================================
     # Shared Helper Methods
@@ -448,9 +450,21 @@ class PrePostCoupling(AbstractCoupling):
                     return False
         return True
 
+    def _instantaneous_node_path(self, params: Bunch, sparse: bool) -> bool:
+        """Whether an instantaneous coupling runs ``pre`` once per node.
+
+        On sparse graphs this evaluates ``pre`` also on nodes without
+        outgoing edges, so it needs the finite-derivative declaration
+        (``PRE_PER_SOURCE``); undeclared couplings keep the edge path there.
+        """
+        return self._pre_per_source(params, sparse) and (
+            not sparse or self._pre_declared_per_source()
+        )
+
     def _validate_pre_param_declarations(self) -> None:
-        """Check ``PRE_PARAMS`` names before tracing."""
-        if self.PRE_PARAMS is None:
+        """Check ``PRE_PARAMS`` names before tracing (only when declared for
+        the current ``pre``; an inherited declaration is ignored)."""
+        if self.PRE_PARAMS is None or not self._declared_for_pre("PRE_PARAMS"):
             return
         names = self.PRE_PARAMS
         if (
@@ -543,7 +557,7 @@ class PrePostCoupling(AbstractCoupling):
         uses_edge_path = (
             is_delayed
             or self.PRE_USES_LOCAL
-            or not self._pre_per_source(self.params, is_sparse)
+            or not self._instantaneous_node_path(self.params, is_sparse)
         )
         if uses_edge_path:
             message_shape = (graph.nnz,) if is_sparse else (n_target, n_source)
@@ -879,7 +893,7 @@ class InstantaneousCoupling(PrePostCoupling):
             else params
         )
         sparse = isinstance(graph, SparseGraph)
-        per_source = self._pre_per_source(params, sparse)
+        per_source = self._instantaneous_node_path(params, sparse)
 
         if per_source:
             # pre once per source value, then transport (W @ m, or an edge gather).
@@ -1537,8 +1551,13 @@ class DelayedCoupling(PrePostCoupling):
         coupling_state: Bunch,
         params: Bunch,
         graph: AbstractGraph,
+        truncated: bool,
     ) -> Tuple[Bunch, Bunch]:
         """Switch a prepared coupling to storing ``pre(s)`` instead of ``s``.
+
+        With a gradient horizon (``truncated``) a stored message carries
+        ``pre``'s parameter dependence across the window cut, so couplings whose
+        ``pre`` reads parameters keep the source states then.
 
         Applies when the coupling opts in (``PRE_PER_SOURCE`` or a separable
         ``pre_source``/``pre_target``), keeps the standard history methods,
@@ -1567,6 +1586,7 @@ class DelayedCoupling(PrePostCoupling):
             # give non-finite derivatives that reach the gradient.
             and self.buffer_strategy != "preallocated"
             and self._pre_per_source(params, isinstance(graph, SparseGraph))
+            and not (truncated and self._pre_param_names())
         ):
             return coupling_data, coupling_state
         data = Bunch(coupling_data)
