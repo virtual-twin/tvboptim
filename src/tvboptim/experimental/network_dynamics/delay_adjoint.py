@@ -45,8 +45,6 @@ def _unsupported(coupling, graph, params):
         if type(coupling).compute is not DelayedCoupling.compute:
             return f"{name} overrides compute()"
         return f"{name} overrides standard history handling"
-    if coupling.buffer_strategy not in ("circular", "roll"):
-        return f"{name} uses buffer_strategy={coupling.buffer_strategy!r} (circular or roll required)"
     if (
         coupling.PRE_USES_LOCAL
         and coupling._pre_mode(params, isinstance(graph, SparseGraph)) != "split"
@@ -109,6 +107,15 @@ def prepare_delay_adjoint(solver, network, n_steps, reduce, heterogeneous_delays
                 fallback(f"coupling {name!r} with this call's parameters: {reason}")
                 return finish()
             reads.append(DelayedRead(name, coupling, data[name], params, config.graph))
+        # Only the initial delay window is live. Reserve the write space
+        # inside each scan so checkpoints never carry the full trajectory.
+        for read in reads:
+            if read.preallocated:
+                initial = state.coupling[read.name]
+                size = read.data.max_delay_steps + 1 + int(read.coupling._interpolating)
+                state.coupling[read.name] = Bunch(
+                    history=initial.history[:size], write_idx=initial.write_idx
+                )
         raw = delay_adjoint_scan(
             op, state, inputs, n_steps, reads, horizon=method.horizon
         )
@@ -145,6 +152,10 @@ class DelayedRead(NamedTuple):
     data: Bunch
     params: Bunch
     graph: object
+
+    @property
+    def preallocated(self):
+        return self.coupling.buffer_strategy == "preallocated"
 
     @property
     def mode(self):
@@ -382,6 +393,17 @@ def delay_adjoint_scan(op, state0, scan_inputs, n_steps, reads, horizon=None):
     S = int(n_steps)
     T = {read.name: state0.coupling[read.name].history.shape[0] for read in reads}
 
+    preallocated = tuple(r.name for r in reads if r.preallocated)
+
+    def reserve(state):
+        if not preallocated:
+            return state
+        state = state.copy()
+        for name in preallocated:
+            buffer = state.coupling[name]
+            buffer.history = jnp.pad(buffer.history, ((0, S), (0, 0), (0, 0)))
+        return state
+
     # ---- the step functions (they close over traced config values) ----
     def rest_step(state, inputs, summed):
         injected = {r.name: r.stage_input(summed[r.name]) for r in reads}
@@ -418,7 +440,7 @@ def delay_adjoint_scan(op, state0, scan_inputs, n_steps, reads, horizon=None):
 
     # ---- closure conversion: closed-over tracers become explicit arguments ----
     ex_inputs = jax.tree.map(lambda x: x[0], scan_inputs)
-    fwd_conv, fwd_c, (_, (_, residual)) = _convert(fwd_step, state0, ex_inputs)
+    fwd_conv, fwd_c, (_, (_, residual)) = _convert(fwd_step, reserve(state0), ex_inputs)
     ex_state_nohist, ex_summed, ex_s = residual
     rest_conv, rest_c, _ = _convert(rest_step, ex_state_nohist, ex_inputs, ex_summed)
     edge_conv, edge_c, trans_conv, trans_c = {}, {}, {}, {}
@@ -455,10 +477,15 @@ def delay_adjoint_scan(op, state0, scan_inputs, n_steps, reads, horizon=None):
             nxt, (out, _) = fwd_conv(fwd_c, state, inputs)
             return nxt, out
 
-        return jax.lax.scan(step, state0, scan_inputs)[1]
+        return jax.lax.scan(step, reserve(state0), scan_inputs)[1]
 
     def solve_fwd(state0, scan_inputs, fwd_c, rest_c, edge_c, trans_c, patterns):
-        final, (outs, resid) = run_forward(state0, scan_inputs, fwd_c)
+        final, (outs, resid) = run_forward(reserve(state0), scan_inputs, fwd_c)
+        # Reuse the preallocated writes as the transmitted signal tape.
+        # Window cuts would detach earlier writes for higher derivatives.
+        if horizon is None:
+            for name in preallocated:
+                resid[2][name] = final.coupling[name].history[T[name] :]
         return outs, (
             resid,
             final.dynamics,

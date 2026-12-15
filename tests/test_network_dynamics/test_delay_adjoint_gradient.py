@@ -218,14 +218,21 @@ class _EdgeDifference(DelayedDifferenceCoupling):
     pre = DelayedDifferenceCoupling.pre
 
 
-@pytest.mark.parametrize("kind,interpolation", [("dense", None), ("sparse", "linear")])
-def test_rolling_difference_matches_edge_formula(kind, interpolation):
+@pytest.mark.parametrize(
+    "kind,interpolation,strategy",
+    [
+        ("dense", None, "roll"),
+        ("sparse", "linear", "roll"),
+        ("dense", "linear", "preallocated"),
+    ],
+)
+def test_delayed_difference_matches_edge_formula(kind, interpolation, strategy):
     def prepared(cls, method):
         def factory(graph):
             coupling = cls(
                 source="x",
                 local="x",
-                buffer_strategy="roll",
+                buffer_strategy=strategy,
                 history_interpolation=interpolation,
             )
             return Network(Linear(gamma=-0.3), {"delayed": coupling}, graph)
@@ -239,9 +246,7 @@ def test_rolling_difference_matches_edge_formula(kind, interpolation):
 
 
 def test_truncated_fallback_keeps_the_horizon():
-    network = _linear_network(
-        DelayedLinearCoupling(source="x", buffer_strategy="preallocated")
-    )
+    network = _linear_network(_EdgeDifference(source="x", local="x"))
     with pytest.warns(UserWarning, match="falls back to Autodiff"):
         f, _ = _prepare_with(network, DelayAdjoint(horizon=4))
     assert f.gradient.method == Autodiff(horizon=4)
@@ -356,14 +361,6 @@ UNSUPPORTED = [
     (
         "target_dependent_pre",
         lambda: _linear_network(_EdgeDifference(source="x", local="x")),
-        {},
-        "coupling 'delayed'",
-    ),
-    (
-        "preallocated",
-        lambda: _linear_network(
-            DelayedLinearCoupling(source="x", buffer_strategy="preallocated")
-        ),
         {},
         "coupling 'delayed'",
     ),
