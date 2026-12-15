@@ -49,6 +49,7 @@ website:
           - file: network_dynamics/noise.qmd
           - file: network_dynamics/external_inputs.qmd
           - file: network_dynamics/solvers.qmd
+          - file: network_dynamics/performance.qmd
       - text: "Advanced Topics"
         menu:
           - text: "UDEs 1: The Mechanics"
