@@ -5,6 +5,7 @@ import jax.numpy as jnp
 import pytest
 
 from tvboptim.experimental.network_dynamics.solvers import (
+    BoundedSolver,
     Euler,
     Heun,
     RungeKutta4,
@@ -117,3 +118,30 @@ def test_nonmatching_noise_tree_is_rejected():
             params,
             {"one": jnp.zeros((1, 2))},
         )
+
+
+def test_native_settings_are_read_only():
+    class Custom(Heun):
+        stage_time_centroid = 0.25
+
+    bounds = {"one": [jnp.array([2.0])]}
+    wrapped = BoundedSolver(Custom(4, True, 8), high=bounds)
+    bounds["one"].clear()
+    wrapped.high["one"].clear()
+    assert wrapped.high["one"][0].item() == 2.0
+    assert wrapped.stage_time_centroid == 0.25
+    assert wrapped.recompute_coupling_per_stage
+    assert (wrapped.block_size, wrapped.grad_horizon) == (4, 8)
+    for solver in (Euler(), Heun(), RungeKutta4(), wrapped.base_solver, wrapped):
+        for name in (
+            "grad_horizon",
+            "block_size",
+            "stage_time_centroid",
+            "recompute_coupling_per_stage",
+        ):
+            with pytest.raises(AttributeError, match="Rebuild.*prepare"):
+                setattr(solver, name, None)
+    with pytest.raises(AttributeError, match="Rebuild"):
+        wrapped.base_solver = Euler()
+    with pytest.raises(AttributeError, match="Rebuild"):
+        del wrapped.base_solver.block_size

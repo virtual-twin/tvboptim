@@ -66,6 +66,31 @@ class NativeSolver(AbstractSolver):
     integration of the dynamics state.
     """
 
+    # Keep custom solvers free to initialize their own attributes. Unlike a
+    # frozen dataclass, this also protects class defaults on subclasses.
+    _settings = frozenset(
+        {
+            "block_size",
+            "recompute_coupling_per_stage",
+            "grad_horizon",
+            "stage_time_centroid",
+        }
+    )
+
+    def __setattr__(self, name, value):
+        if name in self._settings and hasattr(self, name):
+            raise AttributeError(
+                f"{name} is read-only. Rebuild the solver and call prepare again."
+            )
+        super().__setattr__(name, value)
+
+    def __delattr__(self, name):
+        if name in self._settings:
+            raise AttributeError(
+                f"{name} is read-only. Rebuild the solver and call prepare again."
+            )
+        super().__delattr__(name)
+
     def __init__(
         self,
         block_size: int | None = None,
@@ -456,6 +481,8 @@ class BoundedSolver(NativeSolver):
         )
     """
 
+    _settings = NativeSolver._settings | {"base_solver", "low", "high", "_low", "_high"}
+
     def __init__(
         self,
         base_solver: NativeSolver,
@@ -467,8 +494,22 @@ class BoundedSolver(NativeSolver):
         # base_solver via the properties below so that wrapping a solver does
         # not silently lose those settings.
         self.base_solver = base_solver
-        self.low = jax.tree.map(self._normalize_bound_leaf, low)
-        self.high = jax.tree.map(self._normalize_bound_leaf, high)
+        self._low = self._bound_tree(low)
+        self._high = self._bound_tree(high)
+
+    @classmethod
+    def _bound_tree(cls, bound):
+        # Keep a snapshot even when callers edit nested containers in place.
+        leaves, structure = jax.tree.flatten(bound)
+        return structure, tuple(cls._normalize_bound_leaf(x) for x in leaves)
+
+    @property
+    def low(self):
+        return jax.tree.unflatten(*self._low)
+
+    @property
+    def high(self):
+        return jax.tree.unflatten(*self._high)
 
     @staticmethod
     def _normalize_bound_leaf(bound):

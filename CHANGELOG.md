@@ -22,6 +22,10 @@ aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Breaking** Native solver settings are read-only. To change the gradient
+  horizon, block size, stage evaluation or bounds, construct a new solver
+  and call `prepare` again. Existing prepared models keep their settings.
+
 - Instantaneous couplings choose the per-source path from the shapes of the
   parameters `pre()` reads: a per-target `[N, 1]` parameter selects the
   per-connection path, as for delayed couplings.
