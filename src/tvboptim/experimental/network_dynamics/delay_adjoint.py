@@ -25,6 +25,7 @@ those, ``jax.hessian`` (forward over this reverse). Not supported: ``jvp``,
 """
 
 import warnings
+from functools import partial
 from typing import NamedTuple
 
 import equinox as eqx
@@ -33,7 +34,6 @@ import jax.numpy as jnp
 import numpy as np
 
 from .core.bunch import Bunch
-from .coupling._history import delay_counts
 from .coupling.base import DelayedCoupling, InstantaneousCoupling, _sparse_endpoints
 from .graph.sparse import SparseGraph
 from .solvers.gradient import Autodiff, GradientChoice, _autodiff
@@ -162,28 +162,36 @@ class DelayedRead(NamedTuple):
 
         return compute
 
-    def pattern(self, steps):
-        """Read steps, destinations and per-source delay prefix counts."""
+    def pattern(self, steps, horizon):
+        """Only truncated source transforms need a per-source reachability test.
+
+        Exact source messages are already transformed and masked at write
+        time. Edge and interpolated transforms use per-edge masks directly.
+        """
         delays = self.data.delay_steps
-        n = self.graph.weights.shape[1]
+        first = None
+        need_first = (
+            horizon is not None
+            and not self.coupling._interpolating
+            and self.mode != "edge"
+        )
         if isinstance(self.graph, SparseGraph):
             target, source, _ = _sparse_endpoints(self.data, self.graph)
+            if need_first:
+                # A source without outgoing edges cannot reach this rollout.
+                first = (
+                    jnp.full(self.graph.weights.shape[1], steps, delays.dtype)
+                    .at[source]
+                    .min(delays)
+                )
         else:
-            target = jnp.broadcast_to(
-                jnp.arange(self.graph.weights.shape[0])[:, None], delays.shape
-            )
-            source = jnp.arange(n)
-        counts = delay_counts(delays, source, self.data.max_delay_steps + 1, n)
-        first = jnp.argmax(counts > 0, axis=0)
-        return (
-            delays,
-            target,
-            Bunch(
-                below=jnp.pad(jnp.cumsum(counts, axis=0), ((1, 0), (0, 0))),
-                first_delay=first,
-                last_read_row=jnp.where(jnp.any(counts, axis=0), steps - 1 - first, -1),
-            ),
-        )
+            target = jnp.arange(delays.shape[0])[:, None]
+            if need_first:
+                first = jnp.min(delays, axis=0)
+        return delays, target, first
+
+    def transmit(self, dynamics, row):
+        return self.coupling._transmitted(self.data, dynamics, row)
 
     def _edge_layout(self):
         mask = self.data.get("_source_mask")
@@ -207,26 +215,18 @@ class DelayedRead(NamedTuple):
             params[name] = _detach_unread(params[name], valid)
         return params
 
-    def row_messages(self, s_row, valid, source_read, live=None, source_live=None):
-        """Spread one row to all edges, detaching cross-window signals.
-
-        Valid reads always contribute parameter gradients. A source may be
-        read in several windows, so only same-window reads reach its state.
-        """
-        stop = jax.lax.stop_gradient
+    def row_messages(self, s_row, valid, live, source_live):
+        """Valid reads contribute parameter gradients even across a window cut."""
         to_edges, source_mask, weights = self._edge_layout()
-        horizon = live is not None
-        if not horizon:
-            live, source_live = valid, source_read
-
         if self.data.get("stores_messages", False):
             messages = to_edges(s_row)
         elif self.mode != "edge":
             transform = self.coupling._source_messages
             messages = to_edges(transform(s_row, self.params, source_live))
-            if horizon:
-                cut = to_edges(transform(stop(s_row), self.params))
-                messages = jnp.where(live, messages, cut)
+            # Under truncation a source can feed several windows. Only
+            # same-window reads reach the row, while all reach parameters.
+            cut = to_edges(transform(jax.lax.stop_gradient(s_row), self.params))
+            messages = jnp.where(live, messages, cut)
         else:
             x = _detach_unread(to_edges(s_row), live)
             messages = self.coupling.pre(x, None, self._edge_params(valid))
@@ -234,11 +234,9 @@ class DelayedRead(NamedTuple):
             messages = messages * source_mask
         return messages * _detach_unread(weights, valid)[None]
 
-    def pair_messages(self, s_hi, s_lo, valid, live_hi=None, live_lo=None):
+    def pair_messages(self, s_hi, s_lo, valid, live_hi, live_lo):
         """Interpolate before pre. Each row may lie in a different window."""
         to_edges, source_mask, weights = self._edge_layout()
-        if live_hi is None:
-            live_hi = live_lo = valid
         params = self._edge_params(valid)
         frac = _detach_unread(self.data.delay_frac, valid)[None]
         lo = _detach_unread(to_edges(s_lo), live_lo)
@@ -261,41 +259,22 @@ def _strip(state, names):
 
 
 def _zero_cotangent(x):
-    x = jnp.asarray(x)
-    if jnp.issubdtype(x.dtype, jnp.inexact):
-        return jnp.zeros(x.shape, x.dtype)
-    return np.zeros(x.shape, dtype=jax.dtypes.float0)
+    dtype = jnp.result_type(x)
+    if jnp.issubdtype(dtype, jnp.inexact):
+        return jnp.zeros(jnp.shape(x), dtype)
+    return np.zeros(jnp.shape(x), dtype=jax.dtypes.float0)
 
 
 def _zeros_like_tree(tree):
     return jax.tree.map(_zero_cotangent, tree)
 
 
-def _is_float(x):
-    return jnp.issubdtype(jnp.asarray(x).dtype, jnp.inexact)
-
-
-def _acc_zeros(tree):
-    """Float accumulators for the cotangents of ``tree`` (float32 zeros stand
-    in for integer leaves, whose cotangents are dropped)."""
-    return jax.tree.map(
-        lambda x: jnp.zeros(jnp.shape(x), x.dtype if _is_float(x) else jnp.float32),
-        tree,
-    )
-
-
 def _acc_add(acc, cts):
-    """Add a list of cotangents to the accumulators, skipping float0."""
-    return [a + c if _is_float(c) else a for a, c in zip(acc, cts)]
-
-
-def _as_cotangent(primals, acc):
-    """Accumulators as the cotangents of ``primals`` (float0 for integers)."""
-    return jax.tree.map(
-        lambda p, a: a.astype(p.dtype) if _is_float(p) else _zero_cotangent(p),
-        primals,
-        acc,
-    )
+    """Integer leaves have float0 cotangents, which have no addition."""
+    return [
+        a if c.dtype == jax.dtypes.float0 else a + c
+        for a, c in zip(acc, cts, strict=True)
+    ]
 
 
 def _convert(fn, *examples):
@@ -307,13 +286,68 @@ def _convert(fn, *examples):
     converted = eqx.filter_closure_convert(fn, *examples)
     dynamic, static = eqx.partition(converted, lambda x: isinstance(x, jax.core.Tracer))
     values, structure = jax.tree.flatten(dynamic)
-    n = len(examples)
 
-    def call(*args):
-        fn = eqx.combine(structure.unflatten(args[n:]), static)
-        return fn(*args[:n])
+    def call(constants, *args):
+        return eqx.combine(structure.unflatten(constants), static)(*args)
 
     return call, values
+
+
+def _read_masks(pattern, row, steps, horizon, interpolate):
+    """Separate valid reads (parameter gradients) from live reads (state gradients).
+
+    Row u is written by step u-1. A window ends just before the next
+    multiple of horizon. For initial rows the end is at most zero, so no
+    step can send a gradient back into truncated initial history.
+    """
+    delays, _, first = pattern
+    read_step = row + delays
+    valid = (read_step >= 0) & (read_step < steps)
+
+    def end(u):
+        return ((u - 1) // horizon + 1) * horizon
+
+    def live(u):
+        return valid if horizon is None else valid & (read_step < end(u))
+
+    if interpolate:
+        return read_step, (valid, live(row - 1), live(row))
+    source_live = (
+        None
+        if first is None
+        else (row > 0) & (row + first < jnp.minimum(steps, end(row)))
+    )
+    return read_step, (valid, live(row), source_live)
+
+
+def _initial_history(state, ring, acc, pullback, newest, horizon):
+    """Finish the reverse sweep in logical order, then undo the cursor shift."""
+    history = state.history
+    size = history.shape[0]
+    slots = (jnp.arange(size) + state.write_idx) % size
+    interpolate = newest is not None
+
+    def tail(acc, k):
+        row = k - (size - 1)
+        rows = (history[slots[k]],)
+        if interpolate:
+            rows = (history[slots[k - 1]], *rows)
+        ct_rows, ct_params = pullback(ring, row, rows)
+        return _acc_add(acc, ct_params), ct_rows
+
+    # Interpolated pairs overlap. The last row also belongs to the first
+    # pair processed by the main scan, which supplies the newest contribution.
+    acc, grads = jax.lax.scan(tail, acc, jnp.arange(int(interpolate), size))
+    result = _zeros_like_tree(state)
+    if horizon is None:
+        if interpolate:
+            older, newer = grads
+            # newer belongs to slots 1..size-1, older to slots 0..size-2.
+            logical = jnp.concatenate([older, newest[None]]).at[1:].add(newer)
+        else:
+            (logical,) = grads
+        result.history = jnp.zeros_like(history).at[slots].set(logical)
+    return result, acc
 
 
 def delay_adjoint_scan(op, state0, scan_inputs, n_steps, reads, horizon=None):
@@ -338,7 +372,6 @@ def delay_adjoint_scan(op, state0, scan_inputs, n_steps, reads, horizon=None):
         (the final loop state is not returned). Requires ``n_steps >= 1``.
     """
     names = tuple(read.name for read in reads)
-    by_name = {read.name: read for read in reads}
     S = int(n_steps)
     T = {read.name: state0.coupling[read.name].history.shape[0] for read in reads}
 
@@ -363,34 +396,18 @@ def delay_adjoint_scan(op, state0, scan_inputs, n_steps, reads, horizon=None):
         s_next = Bunch()
         for read in reads:
             old = state.coupling[read.name]
-            new = read.coupling.update_state(read.data, old, nxt.dynamics)
-            nxt.coupling[read.name] = new
-            # Recomputing the written row is cheaper than slicing it back
-            # out of the history buffer (A40, dTOR).
-            s_next[read.name] = read.coupling._transmitted(
-                read.data, nxt.dynamics, old.get("next_row")
+            signal = read.transmit(nxt.dynamics, old.get("next_row"))
+            nxt.coupling[read.name] = read.coupling._update_history_from_signal(
+                read.data, old, signal
             )
+            s_next[read.name] = signal
         return nxt, (out, (_strip(state, names), summed, s_next))
 
     # Interpolating couplings read a pair of rows per edge: their edge function
     # takes (s_hi, s_lo) = (row u - 1, row u) instead of one row.
     interp = {read.name: read.coupling._interpolating for read in reads}
 
-    def edge_fn(name):
-        """Edge messages of a row (or interpolated pair) given its masks:
-        ``(valid, source_read[, live, source_live])`` for a row,
-        ``(valid[, live_hi, live_lo])`` for a pair (window masks only under a
-        horizon)."""
-        read = by_name[name]
-        if interp[name]:
-            return lambda s_hi, s_lo, masks: read.pair_messages(s_hi, s_lo, *masks)
-        return lambda row, masks: read.row_messages(row, *masks)
-
-    def trans_fn(name):
-        read = by_name[name]
-        return lambda dyn, row: read.coupling._transmitted(read.data, dyn, row)
-
-    patterns = {read.name: read.pattern(S) for read in reads}
+    patterns = {read.name: read.pattern(S, horizon) for read in reads}
 
     # ---- closure conversion: closed-over tracers become explicit arguments ----
     ex_inputs = jax.tree.map(lambda x: x[0], scan_inputs)
@@ -400,26 +417,19 @@ def delay_adjoint_scan(op, state0, scan_inputs, n_steps, reads, horizon=None):
     )
     rest_conv, rest_c = _convert(rest_step, ex_state_nohist, ex_inputs, ex_summed)
     edge_conv, edge_c, trans_conv, trans_c = {}, {}, {}, {}
-    n_window_masks = 0 if horizon is None else 2
-    for name in names:
-        ex_edge = jnp.ones(patterns[name][0].shape, bool)
-        if interp[name]:
-            ex_masks = (ex_edge,) * (1 + n_window_masks)
-            ex_args = (ex_s[name], ex_s[name], ex_masks)
-        else:
-            ex_source = jnp.ones(ex_s[name].shape[-1], bool)
-            ex_masks = (ex_edge, ex_source) * (1 + n_window_masks // 2)
-            ex_args = (ex_s[name], ex_masks)
-        edge_conv[name], edge_c[name] = _convert(edge_fn(name), *ex_args)
+    for read in reads:
+        name = read.name
+        _, masks = _read_masks(patterns[name], jnp.int32(1), S, horizon, interp[name])
+        message = read.pair_messages if interp[name] else read.row_messages
+        rows = (ex_s[name],) * (2 if interp[name] else 1)
+        edge_conv[name], edge_c[name] = _convert(message, *rows, *masks)
         trans_conv[name], trans_c[name] = _convert(
-            trans_fn(name), state0.dynamics, jnp.int32(0)
+            read.transmit, state0.dynamics, jnp.int32(0)
         )
 
     def run_forward(state0, scan_inputs, fwd_c):
         if horizon is None:
-            return jax.lax.scan(
-                lambda s, x: fwd_conv(s, x, *fwd_c), state0, scan_inputs
-            )
+            return jax.lax.scan(lambda s, x: fwd_conv(fwd_c, s, x), state0, scan_inputs)
 
         # Values unchanged; cuts tangents at window starts as Autodiff does, so
         # differentiating the truncated gradient (e.g. jax.hessian) matches.
@@ -429,7 +439,7 @@ def delay_adjoint_scan(op, state0, scan_inputs, n_steps, reads, horizon=None):
                 lambda v: jnp.where(t % horizon == 0, jax.lax.stop_gradient(v), v),
                 state,
             )
-            return fwd_conv(state, inputs, *fwd_c)
+            return fwd_conv(fwd_c, state, inputs)
 
         return jax.lax.scan(step, state0, (jnp.arange(S), scan_inputs))
 
@@ -437,25 +447,23 @@ def delay_adjoint_scan(op, state0, scan_inputs, n_steps, reads, horizon=None):
     def solve(state0, scan_inputs, fwd_c, rest_c, edge_c, trans_c, patterns):
         # Not differentiated: the same step, without recording residuals.
         def step(state, inputs):
-            nxt, (out, _) = fwd_conv(state, inputs, *fwd_c)
+            nxt, (out, _) = fwd_conv(fwd_c, state, inputs)
             return nxt, out
 
         return jax.lax.scan(step, state0, scan_inputs)[1]
 
     def solve_fwd(state0, scan_inputs, fwd_c, rest_c, edge_c, trans_c, patterns):
         final, (outs, resid) = run_forward(state0, scan_inputs, fwd_c)
-        res = (
+        return outs, (
             resid,
             final.dynamics,
             state0,
             scan_inputs,
-            fwd_c,
             rest_c,
             edge_c,
             trans_c,
             patterns,
         )
-        return outs, res
 
     def solve_bwd(res, ct_outs):
         (
@@ -463,103 +471,40 @@ def delay_adjoint_scan(op, state0, scan_inputs, n_steps, reads, horizon=None):
             final_dynamics,
             state0,
             scan_inputs,
-            fwd_c,
             rest_c,
             edge_c,
             trans_c,
             patterns,
         ) = res
         # Only the outputs are returned, so the final state has no cotangent.
-        lam = jax.tree.map(
-            lambda sd: _zero_cotangent(jnp.zeros(sd.shape, sd.dtype)), ex_state_nohist
-        )
+        lam = _zeros_like_tree(ex_state_nohist)
         MU = {
             name: jnp.zeros((T[name],) + ex_summed[name].shape, ex_summed[name].dtype)
             for name in names
         }
 
-        acc0 = (_acc_zeros(rest_c), _acc_zeros(edge_c), _acc_zeros(trans_c))
+        acc0 = _zeros_like_tree((rest_c, edge_c, trans_c))
 
-        def window_end(row):
-            """Last step of the window holding the step that wrote ``row``."""
-            return ((row - 1) // horizon + 1) * horizon - 1
+        def pullback(name, ring, row, rows):
+            """Gather future cotangents and differentiate one row or pair."""
+            steps, masks = _read_masks(patterns[name], row, S, horizon, interp[name])
+            target = patterns[name][1]
+            g = ring[steps % T[name], :, target]
+            g = jnp.where(masks[0][None], jnp.moveaxis(g, -1, 0), 0.0)
 
-        def gather_mu(name, MU_name, row):
-            """Read cotangents of row ``row`` per edge, the mask of reads inside
-            the run and the read steps."""
-            delay_steps, target = patterns[name][:2]
-            read_step = row + delay_steps
-            valid = (read_step >= 0) & (read_step <= S - 1)
-            g = MU_name[read_step % T[name], :, target]  # [*edge, Qm]
-            g = jnp.where(valid[None], jnp.moveaxis(g, -1, 0), 0.0)
-            return g, valid, read_step
+            def messages(constants, rows):
+                return edge_conv[name](constants, *rows, *masks)
 
-        def row_masks(name, row, valid, read_step, written):
-            """``(valid, source_read[, live, source_live])`` for row ``row``.
-            Under a horizon a read reaches the row only in the window of the
-            step that wrote it; the initial history (``written`` False) gets
-            no gradient then."""
-            table = patterns[name][2]
-            if written:  # row >= 1: one comparison per source
-                source_read = row <= table.last_read_row
-            else:
-                age = -row
-                below = table.below
-                source_read = (
-                    below[jnp.minimum(age + S, below.shape[0] - 1)] > below[age]
-                )
-            if horizon is None:
-                return valid, source_read
-            live = valid & (read_step <= window_end(row))
-            if written:
-                source_live = source_read & (row + table.first_delay <= window_end(row))
-            else:
-                source_live = jnp.zeros_like(source_read)
-            return valid, source_read, live, source_live
-
-        def pair_masks(row, valid, read_step):
-            """``(valid[, live_hi, live_lo])`` for the pair (row ``row - 1``,
-            row ``row``); each row keeps only reads in its own window."""
-            if horizon is None:
-                return (valid,)
-            live_hi = valid & (read_step <= window_end(row - 1))
-            live_lo = valid & (read_step <= window_end(row))
-            return valid, live_hi, live_lo
-
-        def edge_vjp(name, masks, *rows):
-            """Pullback of the edge function at ``rows`` to the rows and the
-            edge-function consts."""
-            return jax.vjp(
-                lambda *a: edge_conv[name](*a[: len(rows)], masks, *a[len(rows) :]),
-                *rows,
-                *edge_c[name],
-            )[1]
-
-        def delayed_row(name, MU_name, row, s_row, written):
-            """Cotangent of transmitted row ``row`` from future reads, plus the
-            edge-function const cotangents."""
-            g, valid, read_step = gather_mu(name, MU_name, row)
-            masks = row_masks(name, row, valid, read_step, written)
-            ct_s, *ct_consts = edge_vjp(name, masks, s_row)(g)
-            return ct_s, ct_consts
-
-        def delayed_pair(name, MU_name, row, s_hi, s_lo):
-            """Interpolated reads of the pair (row ``row - 1``, row ``row``):
-            cotangents of both rows plus the const cotangents."""
-            g, valid, read_step = gather_mu(name, MU_name, row)
-            masks = pair_masks(row, valid, read_step)
-            ct_hi, ct_lo, *ct_consts = edge_vjp(name, masks, s_hi, s_lo)(g)
-            return ct_hi, ct_lo, ct_consts
+            _, vjp = jax.vjp(messages, edge_c[name], rows)
+            ct_params, ct_rows = vjp(g)
+            return ct_rows, ct_params
 
         def transmit_vjp(name, dyn, row, ct_row):
-            """Pull the cotangent of transmitted row ``row`` back to ``dyn``."""
-            _, tvjp = jax.vjp(
-                lambda d, *c: trans_conv[name](d, row.astype(jnp.int32), *c),
-                dyn,
-                *trans_c[name],
+            _, vjp = jax.vjp(
+                trans_conv[name], trans_c[name], dyn, row.astype(jnp.int32)
             )
-            ct_dyn, *ct_tc = tvjp(ct_row)
-            return ct_dyn, ct_tc
+            ct_params, ct_dyn, _ = vjp(ct_row)
+            return ct_dyn, ct_params
 
         # Row 0 is the newest initial-history slot (the forward reads it from
         # there, not from the initial dynamics).
@@ -598,25 +543,22 @@ def delay_adjoint_scan(op, state0, scan_inputs, n_steps, reads, horizon=None):
             row0_ct = dict(row0_ct)
             ct_rows_t = {}
             for name in names:
+                rows = (s_next_t[name],)
                 if interp[name]:
-                    ct_hi, ct_lo, ct_consts = delayed_pair(
-                        name, MU[name], row, s_prev_t[name], s_next_t[name]
-                    )
-                    ct_s = ct_lo
-                    ct_rows_t[name] = jnp.where(t == 0, 0.0, ct_hi)
-                    row0_ct[name] = jnp.where(t == 0, ct_hi, row0_ct[name])
-                else:
-                    ct_s, ct_consts = delayed_row(
-                        name, MU[name], row, s_next_t[name], written=True
-                    )
+                    rows = (s_prev_t[name], *rows)
+                ct_rows, ct_consts = pullback(name, MU[name], row, rows)
+                ct_s = ct_rows[-1]
+                if interp[name]:
+                    ct_rows_t[name] = jnp.where(t == 0, 0.0, ct_rows[0])
+                    row0_ct[name] = jnp.where(t == 0, ct_rows[0], row0_ct[name])
                 ct_dyn, ct_tc = transmit_vjp(name, dyn_next_t, row, ct_s)
                 dyn = dyn + ct_dyn
                 acc_edge[name] = _acc_add(acc_edge[name], ct_consts)
                 acc_trans[name] = _acc_add(acc_trans[name], ct_tc)
             lam_next.dynamics = dyn
 
-            _, rvjp = jax.vjp(rest_conv, state_t, inputs_t, summed_t, *rest_c)
-            ct_state, ct_inputs, ct_summed, *ct_rc = rvjp((lam_next, ct_out_t))
+            _, rvjp = jax.vjp(rest_conv, rest_c, state_t, inputs_t, summed_t)
+            ct_rc, ct_state, ct_inputs, ct_summed = rvjp((lam_next, ct_out_t))
             if horizon is not None:  # the carry is cut at each window start
                 ct_state = jax.tree.map(
                     lambda c: (
@@ -646,72 +588,21 @@ def delay_adjoint_scan(op, state0, scan_inputs, n_steps, reads, horizon=None):
             body, (lam, MU, acc0, row0_ct0), xs, reverse=True
         )
 
-        # Initial-history rows u = 0, -1, ..., -(T-1). Step t reads physical
-        # slot (w0 + t - 1 - d) % T, so row u = t - d lives at (w0 + u - 1) % T,
-        # with w0 the initial write cursor. Logical index k = u + T - 1.
         ct_state0 = Bunch(lam0)
         ct_state0.coupling = Bunch(lam0.coupling)
         for name in names:
-            H0 = state0.coupling[name].history
-            w0 = state0.coupling[name].write_idx
-            slot = (jnp.arange(T[name]) + w0) % T[name]
+            ct_state0.coupling[name], acc_edge[name] = _initial_history(
+                state0.coupling[name],
+                MU[name],
+                acc_edge[name],
+                partial(pullback, name),
+                row0_ct.get(name),
+                horizon,
+            )
 
-            if interp[name]:
-                # Pairs (k - 1, k) of logical rows, k = 1 .. T-1; row 0 (k = T-1)
-                # also gets the body's share from the pair (0, 1).
-                def tail(acc_e, k, name=name, H0=H0, slot=slot):
-                    u = k - (T[name] - 1)
-                    ct_hi, ct_lo, ct_consts = delayed_pair(
-                        name, MU[name], u, H0[slot[k - 1]], H0[slot[k]]
-                    )
-                    return _acc_add(acc_e, ct_consts), (ct_hi, ct_lo)
-
-                acc_edge[name], (ct_his, ct_los) = jax.lax.scan(
-                    tail, acc_edge[name], jnp.arange(1, T[name])
-                )
-                dH0_logical = (
-                    jnp.zeros_like(H0)
-                    .at[1:]
-                    .add(ct_los)
-                    .at[:-1]
-                    .add(ct_his)
-                    .at[T[name] - 1]
-                    .add(row0_ct[name])
-                )
-            else:
-
-                def tail(acc_e, k, name=name, H0=H0, slot=slot):
-                    u = k - (T[name] - 1)
-                    ct_row, ct_consts = delayed_row(
-                        name, MU[name], u, H0[slot[k]], written=False
-                    )
-                    return _acc_add(acc_e, ct_consts), ct_row
-
-                acc_edge[name], dH0_logical = jax.lax.scan(
-                    tail, acc_edge[name], jnp.arange(T[name])
-                )
-            ct_cs = _zeros_like_tree(state0.coupling[name])
-            if horizon is None:  # else cut at the start of window 0
-                ct_cs.history = jnp.zeros_like(H0).at[slot].set(dH0_logical)
-            ct_state0.coupling[name] = ct_cs
-
-        return (
-            ct_state0,
-            ct_inputs,
-            _zeros_like_tree(fwd_c),
-            _as_cotangent(list(rest_c), acc_rest),
-            {n: _as_cotangent(list(edge_c[n]), acc_edge[n]) for n in names},
-            {n: _as_cotangent(list(trans_c[n]), acc_trans[n]) for n in names},
-            _zeros_like_tree(patterns),
-        )
+        # Captures of the primal step are differentiated through the three
+        # component pullbacks. Integer read patterns carry no gradient.
+        return ct_state0, ct_inputs, None, acc_rest, acc_edge, acc_trans, None
 
     solve.defvjp(solve_fwd, solve_bwd)
-    return solve(
-        state0,
-        scan_inputs,
-        list(fwd_c),
-        list(rest_c),
-        {n: list(edge_c[n]) for n in names},
-        {n: list(trans_c[n]) for n in names},
-        patterns,
-    )
+    return solve(state0, scan_inputs, fwd_c, rest_c, edge_c, trans_c, patterns)

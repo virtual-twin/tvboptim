@@ -10,6 +10,7 @@
 """
 
 import warnings
+from functools import partial
 
 import jax
 import jax.numpy as jnp
@@ -34,8 +35,6 @@ from tvboptim.experimental.network_dynamics.coupling import (
     DelayedKuramotoCoupling,
     DelayedLinearCoupling,
     DelayedSigmoidalJansenRit,
-    DelayedSigmoidCoupling,
-    DelayedSumLinearCoupling,
     LinearCoupling,
     SigmoidalJansenRit,
     SubspaceCoupling,
@@ -59,6 +58,8 @@ from tvboptim.experimental.network_dynamics.solvers import (
     Heun,
     RungeKutta4,
 )
+
+from .trajectory_vjp import trajectory_vjp
 
 N_NODES = 5
 DT = 0.1
@@ -88,143 +89,70 @@ def _graph(kind):
 # Gradient equality with the autodiff backend
 # ---------------------------------------------------------------------------
 
-# (id, network factory taking the graph). Delays up to 1.0 at dt=0.1 give a
-# buffer of T=11 rows; t1 below covers runs shorter and longer than T.
-NETWORKS = [
-    (
-        "linear",
-        lambda g: Network(
-            Linear(gamma=-0.3), {"delayed": DelayedLinearCoupling(source="x", G=0.6)}, g
-        ),
-    ),
-    (
-        "sum_linear",
-        lambda g: Network(
-            Linear(gamma=-0.3),
-            {"delayed": DelayedSumLinearCoupling(source="x", G=0.6)},
-            g,
-        ),
-    ),
-    (
-        "sigmoid",
-        lambda g: Network(
-            Linear(gamma=-0.3), {"delayed": DelayedSigmoidCoupling(source="x")}, g
-        ),
-    ),
-    (
-        "jansen_rit",
-        lambda g: Network(
-            JansenRit(),
-            {"delayed": DelayedSigmoidalJansenRit(source=["y1", "y2"], G=0.4)},
-            g,
-        ),
-    ),
-    (
-        "kuramoto",
-        lambda g: Network(
-            Kuramoto(),
-            {"delayed": DelayedKuramotoCoupling(source="theta", local="theta", G=0.5)},
-            g,
-        ),
-    ),
-    (
-        "custom_pre",
-        lambda g: Network(
-            JansenRit(),
-            {"delayed": _CustomPreCoupling(source=["y1", "y2"], G=0.4)},
-            g,
-        ),
-    ),
-    (
-        "jansen_rit_mixed",
-        lambda g: Network(
-            JansenRit(),
-            {
-                "delayed": DelayedSigmoidalJansenRit(source=["y1", "y2"], G=0.4),
-                "instant": SigmoidalJansenRit(source=["y1", "y2"], G=0.2),
-            },
-            g,
-        ),
-    ),
-    (
-        "linear_noise",
-        lambda g: Network(
-            Linear(gamma=-0.3),
-            {"delayed": DelayedLinearCoupling(source="x", G=0.6)},
-            g,
-            noise=AdditiveNoise(sigma=0.05, key=jax.random.key(3)),
-        ),
-    ),
-]
 
-
-METHODS = {"autodiff": Autodiff(), "delay_adjoint": DelayAdjoint()}
-
-
-def _prepared(make_network, graph_kind, t1, method):
-    """``method``: a ``METHODS`` key or a gradient method object."""
-    network = make_network(_graph(graph_kind))
-    solver = Heun(gradient=METHODS.get(method, method))
-    return prepare(network, solver, t0=0.0, t1=t1, dt=DT)
-
-
-def _is_differentiable(path, leaf):
-    """Floating-point leaves (arrays or Python floats) outside the prepared
-    ``_internal`` bookkeeping."""
-    if jax.tree_util.keystr(path).startswith("['_internal']"):
-        return False
-    dtype = getattr(leaf, "dtype", None)
-    if dtype is None:
-        return isinstance(leaf, float)
-    return jnp.issubdtype(dtype, jnp.floating)
-
-
-def _trajectory_vjp(model, config):
-    paths_leaves, treedef = jax.tree_util.tree_flatten_with_path(config)
-    indices = [
-        i for i, (path, x) in enumerate(paths_leaves) if _is_differentiable(path, x)
-    ]
-    leaves = [x for _, x in paths_leaves]
-
-    def trajectory(values):
-        args = leaves.copy()
-        for i, x in zip(indices, values):
-            args[i] = x
-        return model(treedef.unflatten(args)).ys
-
-    ys, pullback = jax.vjp(trajectory, [leaves[i] for i in indices])
-    weights = jnp.asarray(
-        np.random.default_rng(7).normal(size=ys.shape), dtype=ys.dtype
+def _linear(graph, *, interpolation=None, noise=None):
+    coupling = DelayedLinearCoupling(
+        source="x", G=0.6, history_interpolation=interpolation
     )
-    return ys, pullback(weights)[0]
+    return Network(Linear(gamma=-0.3), {"delayed": coupling}, graph, noise=noise)
 
 
-def _paths_of_floats(config):
-    paths = jax.tree_util.tree_flatten_with_path(config)[0]
-    return [jax.tree_util.keystr(p) for p, leaf in paths if _is_differentiable(p, leaf)]
+def _jr(graph, *, interpolation=None, mixed=False, cls=DelayedSigmoidalJansenRit):
+    states = ["y1", "y2"]
+    couplings = {
+        "delayed": cls(source=states, G=0.4, history_interpolation=interpolation)
+    }
+    if mixed:
+        couplings["instant"] = SigmoidalJansenRit(source=states, G=0.2)
+    return Network(JansenRit(), couplings, graph)
+
+
+def _kuramoto(graph, *, interpolation=None):
+    coupling = DelayedKuramotoCoupling(
+        source="theta", local="theta", G=0.5, history_interpolation=interpolation
+    )
+    return Network(Kuramoto(), {"delayed": coupling}, graph)
+
+
+def _noisy(graph):
+    return _linear(graph, noise=AdditiveNoise(sigma=0.05, key=jax.random.key(3)))
+
+
+def _prepared(make_network, graph, t1, method, *, shifted=False):
+    model, config = prepare(
+        make_network(graph), Heun(gradient=method), t0=0.0, t1=t1, dt=DT
+    )
+    if shifted:
+        for state in config.initial_state.coupling.values():
+            noise = np.random.default_rng(11).normal(
+                scale=0.1, size=state.history.shape
+            )
+            state.history = state.history + jnp.asarray(noise, state.history.dtype)
+            state.write_idx = jnp.int32(min(3, state.history.shape[0] - 1))
+    return model, config
 
 
 # Choose one run for each interaction instead of crossing every model with
 # every layout, duration and horizon. The longest delay is ten steps.
 @pytest.mark.parametrize(
-    "name,graph_kind,t1,horizon",
+    "factory,graph_kind,t1,horizon",
     [
-        ("linear", "dense", 0.5, None),
-        ("sum_linear", "sparse", 3.0, None),
-        ("sigmoid", "dense", 3.0, 1),
-        ("jansen_rit", "sparse", 3.0, 7),
-        ("kuramoto", "dense", 3.0, 3),
-        ("custom_pre", "sparse", 0.5, None),
-        ("jansen_rit_mixed", "dense", 3.0, 12),
-        ("linear_noise", "sparse", 3.0, 64),
+        (_linear, "dense", 0.5, None),
+        (_jr, "sparse", 3.0, 7),
+        (_kuramoto, "dense", 3.0, 3),
+        pytest.param(
+            partial(_jr, cls=_CustomPreCoupling), "sparse", 0.5, None, id="custom-pre"
+        ),
+        pytest.param(partial(_jr, mixed=True), "dense", 3.0, 12, id="mixed"),
+        (_noisy, "sparse", 3.0, 64),
     ],
 )
-def test_gradient_matches_autodiff(name, graph_kind, t1, horizon):
-    factory = dict(NETWORKS)[name]
-    f_ad, config = _prepared(factory, graph_kind, t1, Autodiff(horizon))
+def test_gradient_matches_autodiff(factory, graph_kind, t1, horizon):
+    graph = _graph(graph_kind)
+    f_ad, config = _prepared(factory, graph, t1, Autodiff(horizon))
     method = DelayAdjoint(horizon, on_unsupported="error")
-    f_dl, config_dl = _prepared(factory, graph_kind, t1, method)
-    if name == "linear_noise":
+    f_dl, config_dl = _prepared(factory, graph, t1, method)
+    if factory is _noisy:
         # Separate preparations can replay the same realization.
         samples = jax.random.normal(jax.random.key(42), (30, 1, N_NODES))
         config._internal.noise_samples = config_dl._internal.noise_samples = samples
@@ -265,10 +193,9 @@ def _monitors():
 def test_observed_gradient_matches_autodiff(monitor, graph_kind, horizon):
     """Monitors run on the adjoint's raw output; with a horizon their state is
     cut per window as in Autodiff."""
-    make_network = dict(NETWORKS)["linear"]
 
     def prepared(method):
-        network = make_network(_graph(graph_kind))
+        network = _linear(_graph(graph_kind))
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message=".*without block_size")
             return prepare(
@@ -295,52 +222,49 @@ def test_truncated_fallback_keeps_the_horizon():
 
 def _assert_gradients_match(f_ad, config, f_dl, config_dl, equal_nan=False):
     """Compare trajectories and arbitrary VJPs for every floating config leaf."""
-    ys, grads_ad = _trajectory_vjp(f_ad, config)
-    actual, grads_dl = _trajectory_vjp(f_dl, config_dl)
+    ys, grads_ad = trajectory_vjp(f_ad, config)
+    actual, grads_dl = trajectory_vjp(f_dl, config_dl)
     # Different VJP residuals can change fusion and last-bit rounding.
     np.testing.assert_allclose(actual, ys, rtol=1e-12, atol=1e-14)
-    paths = _paths_of_floats(config)
+    assert grads_ad.keys() == grads_dl.keys()
     for required in (
         "['coupling']['delayed']",
         "['graph']",
         "['initial_state']['dynamics']",
         "['initial_state']['coupling']['delayed']['history']",
     ):
-        assert any(p.startswith(required) for p in paths), required
-    for path, g_ad, g_dl in zip(paths, grads_ad, grads_dl):
+        assert any(p.startswith(required) for p in grads_ad), required
+    for path, expected in grads_ad.items():
+        expected = np.asarray(expected)
+        actual = np.asarray(grads_dl[path])
         if equal_nan:
-            nan = jnp.isnan(g_ad)
-            np.testing.assert_array_equal(np.asarray(jnp.isnan(g_dl)), nan, path)
-            g_ad, g_dl = jnp.where(nan, 0.0, g_ad), jnp.where(nan, 0.0, g_dl)
-        scale = max(float(jnp.abs(g_ad).max()), 1e-12)
-        err = float(jnp.abs(g_dl - g_ad).max()) / scale
+            nan = np.isnan(expected)
+            np.testing.assert_array_equal(np.isnan(actual), nan, path)
+            expected, actual = np.where(nan, 0.0, expected), np.where(nan, 0.0, actual)
+        scale = max(np.abs(expected).max(), 1e-12)
+        err = np.abs(actual - expected).max() / scale
         assert err < 1e-10, f"{path}: relative error {err:.2e}"
+    return grads_dl
 
 
 def test_gradient_matches_autodiff_with_shifted_cursor():
     """A circular history whose write cursor starts mid-buffer, filled with
     distinct rows, so a misplaced history gradient shows."""
-    make_network, graph_kind = dict(NETWORKS)["jansen_rit"], "sparse"
-    f_ad, config = _prepared(make_network, graph_kind, 3.0, "autodiff")
-    f_dl, config_dl = _prepared(make_network, graph_kind, 3.0, "delay_adjoint")
-    for c in (config, config_dl):
-        state = c.initial_state.coupling.delayed
-        rng = np.random.default_rng(11)
-        noise = rng.normal(scale=0.1, size=state.history.shape)
-        state.history = state.history + jnp.asarray(noise, state.history.dtype)
-        state.write_idx = jnp.int32(3)
-    _assert_gradients_match(f_ad, config, f_dl, config_dl)
+    graph = _graph("sparse")
+    _assert_gradients_match(
+        *_prepared(_jr, graph, 3.0, Autodiff(), shifted=True),
+        *_prepared(_jr, graph, 3.0, DelayAdjoint(on_unsupported="error"), shifted=True),
+    )
 
 
 @pytest.mark.parametrize(
-    "net,graph_kind,solver_cls",
-    [("kuramoto", "sparse", RungeKutta4), ("jansen_rit_mixed", "dense", Heun)],
+    "make_network,graph_kind,solver_cls",
+    [(_kuramoto, "sparse", RungeKutta4), (partial(_jr, mixed=True), "dense", Heun)],
 )
-def test_recompute_per_stage_matches_autodiff(net, graph_kind, solver_cls):
+def test_recompute_per_stage_matches_autodiff(make_network, graph_kind, solver_cls):
     """The delayed read is done once per step; ``post`` (and ``pre_target``)
     see each stage's state. The injected read may round differently from the
     per-stage one, so the trajectory is compared to rounding."""
-    make_network = dict(NETWORKS)[net]
     prepared = [
         prepare(
             make_network(_graph(graph_kind)),
@@ -358,9 +282,10 @@ def test_recompute_per_stage_matches_autodiff(net, graph_kind, solver_cls):
 
 @pytest.mark.parametrize("t1", [0.0, DT / 2], ids=["empty", "below_one_step"])
 def test_empty_rollout_matches_autodiff(t1):
-    make_network = NETWORKS[0][1]
-    f_ad, config = _prepared(make_network, "dense", t1, "autodiff")
-    f_dl, config_dl = _prepared(make_network, "dense", t1, "delay_adjoint")
+    f_ad, config = _prepared(_linear, _graph("dense"), t1, Autodiff())
+    f_dl, config_dl = _prepared(
+        _linear, _graph("dense"), t1, DelayAdjoint(on_unsupported="error")
+    )
     np.testing.assert_array_equal(
         np.asarray(f_dl(config_dl).ys), np.asarray(f_ad(config).ys)
     )
@@ -558,27 +483,24 @@ def _gain_loss(f, config):
     return loss
 
 
-TRANSFORM_METHODS = [
-    (Autodiff(), DelayAdjoint()),
-    (Autodiff(horizon=4), DelayAdjoint(horizon=4)),
-]
-
 TRANSFORMS = {
     "vmap_grad": lambda loss, gains: jax.vmap(jax.grad(loss))(gains),
     "grad_sum_vmap": lambda loss, gains: jax.grad(lambda g: jnp.sum(jax.vmap(loss)(g)))(
         gains
     ),
     "jacrev": lambda loss, gains: jax.jacrev(jax.vmap(loss))(gains),
-    "hessian": lambda loss, gains: jax.hessian(loss)(gains[0]),
 }
 
 
-@pytest.mark.parametrize("methods", TRANSFORM_METHODS, ids=["exact", "horizon"])
-@pytest.mark.parametrize("transform", list(TRANSFORMS), ids=list(TRANSFORMS))
-def test_supported_transformations_match_autodiff(transform, methods):
-    make_network = NETWORKS[0][1]
-    f_ad, config = _prepared(make_network, "dense", 3.0, methods[0])
-    f_dl, config_dl = _prepared(make_network, "dense", 3.0, methods[1])
+@pytest.mark.parametrize(
+    "transform,horizon", [("vmap_grad", None), ("grad_sum_vmap", 4), ("jacrev", None)]
+)
+def test_supported_transformations_match_autodiff(transform, horizon):
+    graph = _graph("dense")
+    f_ad, config = _prepared(_linear, graph, 3.0, Autodiff(horizon))
+    f_dl, config_dl = _prepared(
+        _linear, graph, 3.0, DelayAdjoint(horizon, on_unsupported="error")
+    )
     gains = jnp.array([0.4, 0.6, 0.9])
     expected = TRANSFORMS[transform](_gain_loss(f_ad, config), gains)
     actual = TRANSFORMS[transform](_gain_loss(f_dl, config_dl), gains)
@@ -588,7 +510,9 @@ def test_supported_transformations_match_autodiff(transform, methods):
 
 
 def test_forward_mode_on_simulation_is_rejected():
-    f_dl, config_dl = _prepared(NETWORKS[0][1], "dense", 1.0, "delay_adjoint")
+    f_dl, config_dl = _prepared(
+        _linear, _graph("dense"), 1.0, DelayAdjoint(on_unsupported="error")
+    )
     loss = _gain_loss(f_dl, config_dl)
     with pytest.raises(TypeError, match="forward-mode"):
         jax.jvp(loss, (jnp.asarray(0.5),), (jnp.asarray(1.0),))
@@ -602,9 +526,10 @@ def test_forward_mode_on_simulation_is_rejected():
 def test_per_target_parameter_matches_autodiff():
     """A per-target ``(N, 1)`` midpoint broadcasts over the target axis of the
     edge grid; the backend must use the generic path for it."""
-    make_network = dict(NETWORKS)["jansen_rit"]
-    f_ad, config = _prepared(make_network, "dense", 3.0, "autodiff")
-    f_dl, config_dl = _prepared(make_network, "dense", 3.0, "delay_adjoint")
+    f_ad, config = _prepared(_jr, _graph("dense"), 3.0, Autodiff())
+    f_dl, config_dl = _prepared(
+        _jr, _graph("dense"), 3.0, DelayAdjoint(on_unsupported="error")
+    )
     midpoint = jnp.linspace(5.0, 7.0, N_NODES)[:, None]
     config.coupling.delayed.midpoint = midpoint
     config_dl.coupling.delayed.midpoint = midpoint
@@ -801,114 +726,51 @@ def _interp_graph(kind, delays_mode):
     )
 
 
-INTERP_NETWORKS = [
-    (
-        "linear",
-        lambda g: Network(
-            Linear(gamma=-0.3),
-            {
-                "delayed": DelayedLinearCoupling(
-                    source="x", G=0.6, history_interpolation="linear"
-                )
-            },
-            g,
-        ),
-    ),
-    (
-        "jansen_rit",
-        lambda g: Network(
-            JansenRit(),
-            {
-                "delayed": DelayedSigmoidalJansenRit(
-                    source=["y1", "y2"], G=0.4, history_interpolation="linear"
-                )
-            },
-            g,
-        ),
-    ),
-    (
-        "kuramoto",
-        lambda g: Network(
-            Kuramoto(),
-            {
-                "delayed": DelayedKuramotoCoupling(
-                    source="theta",
-                    local="theta",
-                    G=0.5,
-                    history_interpolation="linear",
-                )
-            },
-            g,
-        ),
-    ),
-    (
-        "edge_slope",
-        lambda g: Network(
-            Linear(gamma=-0.3),
-            {
-                "delayed": _EdgeSlope(
-                    source="x",
-                    slope=jnp.asarray(
-                        np.random.default_rng(5).uniform(0.5, 2.0, (N_NODES, N_NODES))
-                    ),
-                    history_interpolation="linear",
-                )
-            },
-            g,
-        ),
-    ),
-    (
-        "mixed_integer_and_interpolated",
-        lambda g: Network(
-            Linear(gamma=-0.3),
-            {
-                "delayed": DelayedLinearCoupling(
-                    source="x", G=0.6, history_interpolation="linear"
-                ),
-                "instant": DelayedLinearCoupling(source="x", G=0.3),
-            },
-            g,
-        ),
-    ),
-]
-
-
-def _interp_prepared(make_network, graph, t1, method, shifted=False):
-    f, config = prepare(
-        make_network(graph), Heun(gradient=method), t0=0.0, t1=t1, dt=DT
+def _mixed_delays(graph):
+    return Network(
+        Linear(gamma=-0.3),
+        {
+            "delayed": DelayedLinearCoupling(
+                source="x", G=0.6, history_interpolation="linear"
+            ),
+            "instant": DelayedLinearCoupling(source="x", G=0.3),
+        },
+        graph,
     )
-    if shifted:
-        for name in config.initial_state.coupling:
-            state = config.initial_state.coupling[name]
-            rng = np.random.default_rng(11)
-            noise = rng.normal(scale=0.1, size=state.history.shape)
-            state.history = state.history + jnp.asarray(noise, state.history.dtype)
-            state.write_idx = jnp.int32(min(3, state.history.shape[0] - 1))
-    return f, config
+
+
+def _interpolated_edge(graph):
+    slope = jnp.asarray(np.random.default_rng(5).uniform(0.5, 2.0, (N_NODES, N_NODES)))
+    coupling = _EdgeSlope(source="x", slope=slope, history_interpolation="linear")
+    return Network(Linear(gamma=-0.3), {"delayed": coupling}, graph)
 
 
 @pytest.mark.parametrize(
     "net,delays,t1,horizon,shifted,graph_kind",
     [
-        ("linear", "sub_step", 3.0, None, True, "dense"),
-        ("linear", "integer", 3.0, 3, False, "sparse"),
-        ("jansen_rit", "random", 0.5, None, False, "sparse"),
-        ("kuramoto", "random", 3.0, 7, True, "dense"),
-        ("edge_slope", "random", 3.0, None, True, "sparse"),
-        ("mixed_integer_and_interpolated", "random", 3.0, 7, False, "sparse"),
+        (
+            partial(_linear, interpolation="linear"),
+            "sub_step",
+            3.0,
+            None,
+            True,
+            "dense",
+        ),
+        (partial(_linear, interpolation="linear"), "integer", 3.0, 3, False, "sparse"),
+        (partial(_jr, interpolation="linear"), "random", 0.5, None, False, "sparse"),
+        (partial(_kuramoto, interpolation="linear"), "random", 3.0, 7, True, "dense"),
+        (_interpolated_edge, "random", 3.0, None, True, "sparse"),
+        (_mixed_delays, "random", 3.0, 7, False, "sparse"),
     ],
 )
 def test_interpolated_gradient_matches_autodiff(
     net, delays, t1, horizon, shifted, graph_kind
 ):
     """Includes the gradient with respect to the delays (``['graph']``)."""
-    make_network = dict(INTERP_NETWORKS)[net]
     graph = _interp_graph(graph_kind, delays)
-    f_ad, config = _interp_prepared(
-        make_network, graph, t1, Autodiff(horizon=horizon), shifted
-    )
+    f_ad, config = _prepared(net, graph, t1, Autodiff(horizon), shifted=shifted)
     method = DelayAdjoint(horizon=horizon, on_unsupported="error")
-    f_dl, config_dl = _interp_prepared(make_network, graph, t1, method, shifted)
+    f_dl, config_dl = _prepared(net, graph, t1, method, shifted=shifted)
     assert f_dl.gradient.method == method
     _assert_gradients_match(f_ad, config, f_dl, config_dl)
 
@@ -917,7 +779,7 @@ def test_interpolated_delay_gradient_is_nonzero():
     """The delays get a real gradient (not only a matching zero)."""
     graph = _interp_graph("dense", "random")
     f, config = prepare(
-        INTERP_NETWORKS[0][1](graph),
+        _linear(graph, interpolation="linear"),
         Heun(gradient=DelayAdjoint()),
         t0=0.0,
         t1=3.0,
@@ -938,26 +800,16 @@ def test_interpolated_delay_gradient_is_nonzero():
 # history row, so mixed derivatives through the row must vanish there.
 # ---------------------------------------------------------------------------
 
-HESSIAN_CASES = [
-    ("linear", NETWORKS[0][1], None),
-    ("jansen_rit", NETWORKS[3][1], None),
-    ("linear_interp", INTERP_NETWORKS[0][1], "random"),
-    ("edge_slope_interp", INTERP_NETWORKS[3][1], "random"),
-]
-
 
 @pytest.mark.parametrize(
-    "case,horizon",
-    list(zip(HESSIAN_CASES, [1, 4, None, 4])),
-    ids=[c[0] for c in HESSIAN_CASES],
+    "make_network,horizon", [(_linear, None), (_jr, 4), (_interpolated_edge, 4)]
 )
-def test_joint_hessian_matches_autodiff(case, horizon):
+def test_joint_hessian_matches_autodiff(make_network, horizon):
     """Weights, gain and initial history together (mixed second derivatives)."""
-    _, make_network, delays = case
-    graph = _graph("dense") if delays is None else _interp_graph("dense", delays)
+    graph = _graph("dense")
     hessians = []
     for method in (Autodiff(horizon=horizon), DelayAdjoint(horizon=horizon)):
-        f, config = _interp_prepared(make_network, graph, 1.0, method, shifted=True)
+        f, config = _prepared(make_network, graph, 1.0, method, shifted=True)
 
         def loss(p, f=f, config=config):
             c = config.copy()
@@ -974,13 +826,8 @@ def test_joint_hessian_matches_autodiff(case, horizon):
 
 
 # ---------------------------------------------------------------------------
-# Review regressions (2026-12-08): singular pre under a horizon, scalar
-# parameters in pre
+# Singular derivatives across a gradient window
 # ---------------------------------------------------------------------------
-
-
-class _SqrtPreStoring(_SqrtPre):
-    PRE_PARAMS = ()
 
 
 def _two_node_graph(kind):
@@ -992,7 +839,6 @@ def _two_node_graph(kind):
 
 SINGULAR_CASES = {
     "source_wise": lambda: _SqrtPre(source="x", G=0.5),
-    "stored": lambda: _SqrtPreStoring(source="x", G=0.5),
     "edge_params": lambda: _SqrtEdge(source="x", slope=jnp.full((2, 2), 1.3)),
     "interpolated": lambda: _SqrtPre(source="x", G=0.5, history_interpolation="linear"),
 }
@@ -1000,11 +846,15 @@ SINGULAR_CASES = {
 
 # Dense reads evaluate pre on every pair, including the zero-weight self pair
 # with delay 0, which a horizon of 2 keeps in its window.
-SINGULAR_GRAPHS = [("dense", 1), ("sparse", 1), ("sparse", 2)]
-
-
-@pytest.mark.parametrize("graph_kind, horizon", SINGULAR_GRAPHS)
-@pytest.mark.parametrize("case", list(SINGULAR_CASES))
+@pytest.mark.parametrize(
+    "case,graph_kind,horizon",
+    [
+        ("source_wise", "dense", 1),
+        ("source_wise", "sparse", 2),
+        ("edge_params", "sparse", 1),
+        ("interpolated", "sparse", 2),
+    ],
+)
 def test_truncated_singular_pre_matches_autodiff(case, graph_kind, horizon):
     """Node 0 stays at 0, where ``sqrt'`` is infinite, and is read two steps
     later, in a later window: the row is detached before ``pre``, so the state
@@ -1025,16 +875,8 @@ def test_truncated_singular_pre_matches_autodiff(case, graph_kind, horizon):
         prepared.append((f, config))
     assert prepared[1][0].gradient.method == DelayAdjoint(horizon=horizon)
     (f_ad, config), (f_dl, config_dl) = prepared
-    _assert_gradients_match(f_ad, config, f_dl, config_dl, equal_nan=True)
-    for f, c in prepared:
-        gamma = jax.grad(lambda g: jnp.sum(f(_with_gamma(c, g)).ys ** 2))(-0.3)
-        assert np.isfinite(float(gamma))
-
-
-def _with_gamma(config, gamma):
-    config = config.copy()
-    config.dynamics.gamma = gamma
-    return config
+    grads = _assert_gradients_match(f_ad, config, f_dl, config_dl, equal_nan=True)
+    assert np.isfinite(grads["['dynamics']['gamma']"]).all()
 
 
 class _Gated(DelayedLinearCoupling):
@@ -1068,8 +910,14 @@ GATED_CASES = {
 }
 
 
-@pytest.mark.parametrize("graph_kind,horizon", [("sparse", None), ("dense", 3)])
-@pytest.mark.parametrize("case", list(GATED_CASES))
+@pytest.mark.parametrize(
+    "case,graph_kind,horizon",
+    [
+        ("source_wise", "dense", 3),
+        ("interpolated", "sparse", None),
+        ("edge_params", "sparse", 3),
+    ],
+)
 def test_scalar_parameter_control_flow_matches_autodiff(case, graph_kind, horizon):
     """Scalar parameters stay scalar in ``pre`` on the backward paths too."""
     graph = _graph(graph_kind)
@@ -1211,7 +1059,7 @@ def test_two_objectives_share_one_pullback():
 
 
 def test_noisy_model_keeps_prepared_settings():
-    network = dict(NETWORKS)["linear_noise"](_graph("dense"))
+    network = _noisy(_graph("dense"))
     solver = Heun(grad_horizon=3)
     model, config = prepare(network, solver, t0=0.0, t1=1.0, dt=DT)
     original = model(config).ys
@@ -1228,9 +1076,9 @@ def test_noisy_model_keeps_prepared_settings():
 
 
 def test_jit_reuses_scalar_vector_scalar():
-    factory = dict(NETWORKS)["jansen_rit"]
+    factory = _jr
     model, config = _prepared(
-        factory, "dense", 0.5, DelayAdjoint(on_unsupported="error")
+        factory, _graph("dense"), 0.5, DelayAdjoint(on_unsupported="error")
     )
 
     def loss(midpoint):

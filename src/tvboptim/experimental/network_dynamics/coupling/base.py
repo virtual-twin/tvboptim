@@ -1539,16 +1539,10 @@ class DelayedCoupling(PrePostCoupling):
         Returns:
             New Bunch with updated history buffer (and write_idx for non-roll)
         """
-        stored = coupling_data.get("stores_messages", False)
         signal = self._transmitted(
             coupling_data, new_state, coupling_state.get("next_row")
         )
-        updated = self._update_history_from_signal(
-            coupling_data, coupling_state, signal
-        )
-        if stored:
-            updated.next_row = coupling_state.next_row + 1
-        return updated
+        return self._update_history_from_signal(coupling_data, coupling_state, signal)
 
     def _transmitted(self, data, new_state, row):
         """Compute the row written after an accepted step."""
@@ -1566,9 +1560,12 @@ class DelayedCoupling(PrePostCoupling):
         transmitted: jnp.ndarray,
     ) -> Bunch:
         """Advance a delayed buffer with one accepted canonical signal."""
-        return write_history(
+        updated = write_history(
             self.buffer_strategy, coupling_data, coupling_state, transmitted
         )
+        if coupling_data.get("stores_messages", False):
+            updated.next_row = coupling_state.next_row + 1
+        return updated
 
     def _build_network_form(self, pre_form: str, post_form: str) -> str:
         """Build network form for delayed coupling.

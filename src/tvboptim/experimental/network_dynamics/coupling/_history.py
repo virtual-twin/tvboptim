@@ -54,7 +54,8 @@ def message_reads(state, delays, source, n_steps):
     gather reads every pair, including cells with zero weight.
     """
     n_rows, _, n_sources = state.history.shape
-    counts = delay_counts(delays, source, n_rows, n_sources)
+    counts = jnp.zeros((n_rows, n_sources), dtype=jnp.int32)
+    counts = counts.at[delays, source].add(1)
 
     # An initial sample of age a is read if any delay d satisfies
     # a <= d < a + n_steps. Prefix sums also cover runs shorter than the
@@ -68,9 +69,3 @@ def message_reads(state, delays, source, n_steps):
     first_delay = jnp.argmax(counts > 0, axis=0)
     last = jnp.where(below[-1] > 0, n_steps - 1 - first_delay, -1)
     return initial, last
-
-
-def delay_counts(delays, source, n_rows, n_sources):
-    """Number of outgoing edges for each delay and source."""
-    counts = jnp.zeros((n_rows, n_sources), dtype=jnp.int32)
-    return counts.at[delays, source].add(1)
