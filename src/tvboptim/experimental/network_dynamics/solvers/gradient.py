@@ -87,11 +87,11 @@ class DelayAdjoint(GradientMethod):
     delayed couplings it uses that the backward of a delay is an advance: the
     gradient of a signal sent at time ``t`` is read from the later steps that
     received it. Autodiff instead adds every step's gradient into a full-size
-    copy of the history buffer. Same gradient, less time and memory. The
-    simulation itself is unchanged.
+    copy of the history buffer. Avoiding that work can reduce runtime and
+    memory use without changing the forward simulation.
 
-    Applies to a ``Network`` whose delayed couplings use the default circular
-    history buffer and whose ``pre`` reads only the source, reads per-edge
+    Applies to a ``Network`` whose delayed couplings use circular or rolling
+    history buffers and whose ``pre`` reads only the source, reads per-edge
     parameters (``EDGE_PARAMS``) or declares a separable
     ``pre_source``/``pre_target``. The backward evaluates ``pre`` also on
     history values the simulation never reads, with the gradient of those
@@ -105,17 +105,18 @@ class DelayAdjoint(GradientMethod):
     the history itself. Independent custom couplings alongside a supported
     delayed coupling retain their own state and ordinary autodiff. Their
     history can still dominate memory. See ``model.gradient.accelerated``
-    for the names of the specialized couplings. Monitors passed with ``observe=`` run on the raw
-    output. With ``recompute_coupling_per_stage`` the delayed read is done once
-    per step and only ``post`` runs per stage. Not combinable with
-    ``block_size`` or ``reduce``. Elsewhere the solve uses
-    ``Autodiff``; a network without delayed couplings does so silently.
+    for the names of the specialized couplings.
 
-    Reverse mode only: ``grad``, ``value_and_grad``, ``jacrev``, ``vmap`` of
-    those and ``jax.hessian`` work. ``jax.jvp``, ``jax.jacfwd`` and
-    ``jax.linearize`` applied to the simulation fail with JAX's
-    "can't apply forward-mode autodiff (jvp) to a custom_vjp function"; use
-    ``Autodiff()`` for those.
+    Monitors passed with ``observe=`` consume the stacked raw outputs.
+    With ``recompute_coupling_per_stage`` the delayed read runs once per
+    step and the target factors and ``post`` run at each stage.
+    Using ``block_size`` or ``reduce`` triggers the unsupported-feature
+    policy. Standard instantaneous networks use ``Autodiff`` silently.
+
+    Use ``grad``, ``value_and_grad`` or ``jacrev`` for reverse mode.
+    Gradients can be mapped with ``vmap`` or ``pmap``. Forward-over-reverse
+    ``jax.hessian`` also works. Use ``Autodiff()`` for ``jax.jvp``,
+    ``jax.jacfwd`` or ``jax.linearize`` applied directly to the simulation.
 
     Args:
         horizon: If None (default), the gradient is exact over the whole

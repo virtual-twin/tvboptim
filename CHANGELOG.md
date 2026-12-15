@@ -9,8 +9,8 @@ aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - Native solvers accept `gradient=Autodiff()` (default) or experimental
-  `gradient=DelayAdjoint()` for reverse-mode fitting with circular delayed
-  couplings. Both support a gradient horizon. Inspect `model.gradient` for
+  `gradient=DelayAdjoint()` for reverse-mode fitting with circular or rolling
+  delay histories. Both support a gradient horizon. Inspect `model.gradient` for
   the prepared method, accelerated couplings and fallback reason.
 
 - Delayed couplings can store `pre(s)` in their history instead of the source
@@ -22,8 +22,8 @@ aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `PRE_PARAMS` lists the parameters `pre()` reads, so parameters used only in
   `post()` may have any shape.
 - Separable target-dependent `pre()`: a coupling can declare `pre_source` and
-  `pre_target` to keep the per-source path. `KuramotoCoupling` and
-  `DelayedKuramotoCoupling` declare it.
+  `pre_target` to keep the per-source path. `KuramotoCoupling`,
+  `DelayedKuramotoCoupling` and `DelayedDifferenceCoupling` declare it.
 
 ### Changed
 

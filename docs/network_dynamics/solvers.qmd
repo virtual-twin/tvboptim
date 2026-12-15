@@ -391,16 +391,20 @@ windows with the adjoint, pass `gradient=DelayAdjoint(horizon=500)`.
 
 | Feature | Autodiff | DelayAdjoint |
 | --- | --- | --- |
-| `grad`, `jacrev`, `vmap`, `jax.hessian` | yes | yes |
+| `grad`, `jacrev`, `vmap`, `pmap`, `jax.hessian` | yes | yes |
 | `jvp`, `jacfwd`, `linearize` on the simulation | yes | no |
 | Recompute coupling per stage | yes | yes |
 | Linear interpolation and delay gradients | yes | yes |
-| Temporal observations | yes | yes, retains raw output |
+| Temporal observations | yes | yes, stacks raw outputs before applying the monitor |
 | `block_size`, legacy `reduce`, heterogeneous networks | yes | no |
 
 The experimental adjoint supports standard delayed couplings with circular
-history. The source transform may read edge parameters. A target-dependent
+or rolling history. The source transform may read edge parameters. A target-dependent
 transform requires a separable `pre_source` and `pre_target`, as in Kuramoto.
+For example, `DelayedDifferenceCoupling` sums the delayed signals and the
+incoming weights separately. It then subtracts the current local state
+times the incoming weight sum. This keeps the local term instantaneous
+even when every connection has a delay.
 The [coupling guide](coupling.qmd) describes the declarations and the
 finite-derivative requirement on unread inputs.
 

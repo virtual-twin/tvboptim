@@ -109,6 +109,10 @@ DELAYED = [
 ]
 
 
+BUILTINS = [make() for _, _, make in INSTANT] + DELAYED
+SEPARABLE = (KuramotoCoupling, DelayedKuramotoCoupling, DelayedDifferenceCoupling)
+
+
 def _weights():
     rng = np.random.default_rng(0)
     weights = rng.random((N_NODES, N_NODES)) * (rng.random((N_NODES, N_NODES)) < 0.7)
@@ -142,11 +146,11 @@ def _prepared(coupling, dynamics, graph, name):
 
 @pytest.mark.parametrize(
     "coupling",
-    [make() for _, _, make in INSTANT] + DELAYED,
+    BUILTINS,
     ids=[c[0] for c in INSTANT] + [type(c).__name__ for c in DELAYED],
 )
 def test_per_source_rule_follows_declared_flags(coupling):
-    if isinstance(coupling, (KuramotoCoupling, DelayedKuramotoCoupling)):
+    if isinstance(coupling, SEPARABLE):
         expected = "split"
     elif coupling.PRE_USES_LOCAL or coupling.EDGE_PARAMS:
         expected = "edge"
@@ -373,7 +377,7 @@ def test_stored_messages_match_read_time_pre(
             ),
             False,
         ),
-        (DelayedDifferenceCoupling(source="x", local="x"), False),
+        (DelayedDifferenceCoupling(source="x", local="x"), True),
         (DelayedKuramotoCoupling(source="theta", local="theta"), True),
         (
             DelayedSigmoidalJansenRit(
@@ -518,14 +522,11 @@ def test_extreme_unread_history_keeps_gradient_finite():
 # Separable target-dependent pre: pre_source / pre_target
 # ---------------------------------------------------------------------------
 
-SEPARABLE = [
-    KuramotoCoupling(source="theta", local="theta"),
-    DelayedKuramotoCoupling(source="theta", local="theta"),
-]
-
 
 @pytest.mark.parametrize(
-    "coupling", SEPARABLE, ids=[type(c).__name__ for c in SEPARABLE]
+    "coupling",
+    [c for c in BUILTINS if isinstance(c, SEPARABLE)],
+    ids=lambda c: type(c).__name__,
 )
 def test_split_equals_pre(coupling):
     """``pre_target(sum_j w_ij pre_source(s_j), x_i) == sum_j w_ij pre(s_j, x_i)``."""

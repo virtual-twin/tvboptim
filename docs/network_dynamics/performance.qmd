@@ -10,7 +10,7 @@ Start with the quantity you need from each simulation. A parameter sweep pays fo
 | Reverse-mode gradients through long delays | Try `Heun(gradient=DelayAdjoint())` and check which couplings it accelerates. |
 | A low-rate signal from a long simulation | Combine `observe=` with a native solver such as `Heun(block_size=1000)` and the default `Autodiff()`. Choose a block size aligned with the observation windows. |
 | Forward-mode derivatives such as `jax.jacfwd` | Keep `Autodiff()`. |
-| A sweep across devices with `jax.pmap` | Keep `Autodiff()`. With the experimental adjoint, Equinox can reject differences in sharding metadata even for a forward call. |
+| Independent gradients across devices | Use `jax.pmap(jax.value_and_grad(loss))` with one parameter set per device. Both gradient methods support this. |
 
 ## Where does the memory go?
 
@@ -50,7 +50,7 @@ Times cover the loss and gradient for the entire batch in float32 with JAX 0.12.
 
 On the A40, eight independent adjoint fits together took 109 ms, compared with about 481 ms for eight successive calls. That throughput gain cost more temporary memory. For adjoint fits on one device, use `jax.vmap` over independent parameter sets.
 
-For forward sweeps, `ParallelExecution` uses `jax.pmap` internally, so keep the default `Autodiff()`. Vary `n_vmap` (batch size per device) separately from `n_pmap` (device count). Compare runs per second at a batch size you can sustain.
+For forward sweeps, `ParallelExecution` uses `jax.pmap` internally. Forward calls need no gradient specialization. Vary `n_vmap` (batch size per device) separately from `n_pmap` (device count). Compare runs per second at a batch size you can sustain.
 
 ## Measure your own fit
 

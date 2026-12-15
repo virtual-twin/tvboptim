@@ -441,6 +441,8 @@ model, state = prepare(network, Heun(), t1 = t1_init, dt = dt)
 
 We let the network settle for 20 seconds with the default Heun solver. We then use the end of that run to initialize the one-second simulation used for the parameter sweep and fit.
 
+We choose `DelayAdjoint()` for the one-second model because fitting requires reverse-mode gradients through the delayed coupling. The parameter sweep reuses that model and only runs the forward simulation. During fitting, the adjoint gathers gradients from later steps that received each signal. This can reduce memory use without shortening the gradient horizon. We print the accelerated coupling names to check the selection. See the [performance guide](../network_dynamics/performance.qmd) for measurements and alternatives.
+
 ```{python}
 #| echo: true
 # First simulation: transient dynamics
@@ -448,7 +450,9 @@ result = model(state)
 
 # Update network with final state as new initial conditions
 network.update_history(result)
-model, state = prepare(network, Heun(), t1=t1, dt=dt)
+solver = Heun(gradient=DelayAdjoint())
+model, state = prepare(network, solver, t1=t1, dt=dt)
+print(model.gradient.accelerated)
 
 # Second simulation: quasi-stationary dynamics
 result2 = model(state)
@@ -500,9 +504,9 @@ To compare our simulations with the target MEG frequency gradient, we need to co
 
 ```{python}
 #| echo: true
-def spectrum(state, simulate=model):
+def spectrum(state):
     """Compute power spectral density for each region using Welch's method."""
-    raw = simulate(state)
+    raw = model(state)
     # Subsample by a factor of 10 to get 100 Hz sampling rate
     f, Pxx = jax.scipy.signal.welch(raw.data[::10, 0, :].T, fs=np.round(1000/dt / 10))
     return f, Pxx
@@ -645,14 +649,8 @@ plt.tight_layout()
 
 The loss function quantifies how well the model's spectra match the target spectra. We use correlation between predicted and target power spectra as our similarity metric. The loss is defined as 1 minus the mean correlation across all regions, so minimizing the loss maximizes spectral similarity.
 
-The sweep only needed forward simulations. Fitting also needs gradients through the delayed coupling. We prepare the same one-second simulation with `DelayAdjoint()` and check which coupling it accelerates. In reverse, the adjoint gathers gradients from later steps that received each signal. This can reduce memory use without shortening the gradient horizon. See the [performance guide](../network_dynamics/performance.qmd) for measurements and alternatives.
-
 ```{python}
 #| echo: true
-solver = Heun(gradient=DelayAdjoint())
-fit_model, _ = prepare(network, solver, t1=t1, dt=dt)
-print(fit_model.gradient.accelerated)
-
 def loss(state):
     """
     Compute loss as 1 - mean correlation between predicted and target PSDs.
@@ -660,7 +658,7 @@ def loss(state):
     Lower loss means better match between model and target spectra.
     """
     # Compute the power spectral density from the current state
-    frequencies, predicted_psd = spectrum(state, fit_model)
+    frequencies, predicted_psd = spectrum(state)
 
     # Calculate correlation coefficient between each predicted PSD and its target
     # vmap applies the correlation function across all PSD pairs in parallel

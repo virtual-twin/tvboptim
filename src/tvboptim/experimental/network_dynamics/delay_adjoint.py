@@ -16,10 +16,10 @@ loop. This backend instead keeps the history out of the backward entirely:
   future instead of scattered into the past.
 
 Parameters closed over by the step are made explicit with
-``eqx.filter_closure_convert`` so their cotangents come out of the per-step VJPs (the
+``jax.make_jaxpr`` so their cotangents come out of the per-step VJPs (the
 pattern of ``jax.experimental.ode.odeint``).
 
-Supported transformations: ``grad``/``value_and_grad``, ``jacrev``, ``vmap`` of
+Supported transformations: ``grad``/``value_and_grad``, ``jacrev``, ``vmap`` and ``pmap`` of
 those, ``jax.hessian`` (forward over this reverse). Not supported: ``jvp``,
 ``jacfwd`` or ``linearize`` applied directly to the simulation.
 """
@@ -45,10 +45,8 @@ def _unsupported(coupling, graph, params):
         if type(coupling).compute is not DelayedCoupling.compute:
             return f"{name} overrides compute()"
         return f"{name} overrides standard history handling"
-    if coupling.buffer_strategy != "circular":
-        return (
-            f"{name} uses buffer_strategy={coupling.buffer_strategy!r} (circular only)"
-        )
+    if coupling.buffer_strategy not in ("circular", "roll"):
+        return f"{name} uses buffer_strategy={coupling.buffer_strategy!r} (circular or roll required)"
     if (
         coupling.PRE_USES_LOCAL
         and coupling._pre_mode(params, isinstance(graph, SparseGraph)) != "split"
@@ -283,14 +281,23 @@ def _convert(fn, *examples):
     jax.closure_convert can leave JIT tracers in the backward closure when
     differentiating an already jitted model. Keep concrete constants static.
     """
-    converted = eqx.filter_closure_convert(fn, *examples)
-    dynamic, static = eqx.partition(converted, lambda x: isinstance(x, jax.core.Tracer))
+    # Scan slices and indexed examples can have different sharding metadata
+    # under pmap. Trace once and replay the flat step on the local arrays.
+    closed, output = jax.make_jaxpr(fn, return_shape=True)(*examples)
+    dynamic, static = eqx.partition(
+        closed.consts, lambda x: isinstance(x, jax.core.Tracer)
+    )
     values, structure = jax.tree.flatten(dynamic)
+    result = jax.tree.structure(output)
+    jaxpr = closed.jaxpr
 
     def call(constants, *args):
-        return eqx.combine(structure.unflatten(constants), static)(*args)
+        consts = eqx.combine(structure.unflatten(constants), static)
+        return result.unflatten(
+            jax.core.eval_jaxpr(jaxpr, consts, *jax.tree.leaves(args))
+        )
 
-    return call, values
+    return call, values, output
 
 
 def _read_masks(pattern, row, steps, horizon, interpolate):
@@ -324,7 +331,7 @@ def _initial_history(state, ring, acc, pullback, newest, horizon):
     """Finish the reverse sweep in logical order, then undo the cursor shift."""
     history = state.history
     size = history.shape[0]
-    slots = (jnp.arange(size) + state.write_idx) % size
+    slots = (jnp.arange(size) + state.get("write_idx", 0)) % size
     interpolate = newest is not None
 
     def tail(acc, k):
@@ -411,19 +418,17 @@ def delay_adjoint_scan(op, state0, scan_inputs, n_steps, reads, horizon=None):
 
     # ---- closure conversion: closed-over tracers become explicit arguments ----
     ex_inputs = jax.tree.map(lambda x: x[0], scan_inputs)
-    fwd_conv, fwd_c = _convert(fwd_step, state0, ex_inputs)
-    _, (_, (ex_state_nohist, ex_summed, ex_s)) = jax.eval_shape(
-        fwd_step, state0, ex_inputs
-    )
-    rest_conv, rest_c = _convert(rest_step, ex_state_nohist, ex_inputs, ex_summed)
+    fwd_conv, fwd_c, (_, (_, residual)) = _convert(fwd_step, state0, ex_inputs)
+    ex_state_nohist, ex_summed, ex_s = residual
+    rest_conv, rest_c, _ = _convert(rest_step, ex_state_nohist, ex_inputs, ex_summed)
     edge_conv, edge_c, trans_conv, trans_c = {}, {}, {}, {}
     for read in reads:
         name = read.name
         _, masks = _read_masks(patterns[name], jnp.int32(1), S, horizon, interp[name])
         message = read.pair_messages if interp[name] else read.row_messages
         rows = (ex_s[name],) * (2 if interp[name] else 1)
-        edge_conv[name], edge_c[name] = _convert(message, *rows, *masks)
-        trans_conv[name], trans_c[name] = _convert(
+        edge_conv[name], edge_c[name], _ = _convert(message, *rows, *masks)
+        trans_conv[name], trans_c[name], _ = _convert(
             read.transmit, state0.dynamics, jnp.int32(0)
         )
 
@@ -510,7 +515,7 @@ def delay_adjoint_scan(op, state0, scan_inputs, n_steps, reads, horizon=None):
         # there, not from the initial dynamics).
         newest0 = {
             name: state0.coupling[name].history[
-                (state0.coupling[name].write_idx - 1) % T[name]
+                (state0.coupling[name].get("write_idx", 0) - 1) % T[name]
             ]
             for name in names
             if interp[name]

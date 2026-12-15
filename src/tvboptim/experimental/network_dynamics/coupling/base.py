@@ -1355,15 +1355,11 @@ class DelayedCoupling(PrePostCoupling):
             k = jnp.floor(d_real).astype(jnp.int32)
             coupling_data.delay_frac = d_real - k
 
+            coupling_data.delay_steps = k
             if self.buffer_strategy == "roll":
                 # Interpolation extends the rolling history by one older row.
                 coupling_data.delay_indices = (max_delay_steps + 1) - k
                 coupling_data.delay_indices_hi = coupling_data.delay_indices - 1
-            else:  # circular, preallocated: index resolution needs write_idx,
-                # which lives in coupling_state (scan carry), not available
-                # here -- deferred to compute(), same split as the
-                # non-interpolating path below.
-                coupling_data.delay_steps = k
 
             return coupling_data
 
@@ -1379,10 +1375,9 @@ class DelayedCoupling(PrePostCoupling):
 
         delay_steps = jnp.clip(delay_steps_raw, 0, max_delay_steps)
 
+        coupling_data.delay_steps = delay_steps
         if self.buffer_strategy == "roll":
             coupling_data.delay_indices = max_delay_steps - delay_steps
-        else:  # circular, preallocated
-            coupling_data.delay_steps = delay_steps
 
         return coupling_data
 
@@ -1508,16 +1503,12 @@ class DelayedCoupling(PrePostCoupling):
         data = Bunch(coupling_data)
         data.stores_messages = True
         data.message_params = params
-        if self.buffer_strategy == "roll":
-            delays = data.max_delay_steps - data.delay_indices
-        else:
-            delays = data.delay_steps
         if sparse:
             _, source, _ = _sparse_endpoints(data, graph)
         else:
             source = jnp.arange(graph.weights.shape[1])
         read, data.last_read_row = message_reads(
-            coupling_state, delays, source, n_steps
+            coupling_state, data.delay_steps, source, n_steps
         )
         state = Bunch(coupling_state)
         state.history = jax.vmap(self._source_messages, in_axes=(0, None, 0))(

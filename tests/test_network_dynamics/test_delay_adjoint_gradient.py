@@ -213,8 +213,35 @@ def test_observed_gradient_matches_autodiff(monitor, graph_kind, horizon):
     _assert_gradients_match(f_ad, config, f_dl, config_dl)
 
 
+class _EdgeDifference(DelayedDifferenceCoupling):
+    # Redeclaring pre disables the inherited factorization.
+    pre = DelayedDifferenceCoupling.pre
+
+
+@pytest.mark.parametrize("kind,interpolation", [("dense", None), ("sparse", "linear")])
+def test_rolling_difference_matches_edge_formula(kind, interpolation):
+    def prepared(cls, method):
+        def factory(graph):
+            coupling = cls(
+                source="x",
+                local="x",
+                buffer_strategy="roll",
+                history_interpolation=interpolation,
+            )
+            return Network(Linear(gamma=-0.3), {"delayed": coupling}, graph)
+
+        return _prepared(factory, _graph(kind), 2.0, method)
+
+    _assert_gradients_match(
+        *prepared(_EdgeDifference, Autodiff()),
+        *prepared(DelayedDifferenceCoupling, DelayAdjoint(on_unsupported="error")),
+    )
+
+
 def test_truncated_fallback_keeps_the_horizon():
-    network = _linear_network(DelayedLinearCoupling(source="x", buffer_strategy="roll"))
+    network = _linear_network(
+        DelayedLinearCoupling(source="x", buffer_strategy="preallocated")
+    )
     with pytest.warns(UserWarning, match="falls back to Autodiff"):
         f, _ = _prepare_with(network, DelayAdjoint(horizon=4))
     assert f.gradient.method == Autodiff(horizon=4)
@@ -328,14 +355,14 @@ UNSUPPORTED = [
     ),
     (
         "target_dependent_pre",
-        lambda: _linear_network(DelayedDifferenceCoupling(source="x", local="x")),
+        lambda: _linear_network(_EdgeDifference(source="x", local="x")),
         {},
         "coupling 'delayed'",
     ),
     (
-        "roll_buffer",
+        "preallocated",
         lambda: _linear_network(
-            DelayedLinearCoupling(source="x", buffer_strategy="roll")
+            DelayedLinearCoupling(source="x", buffer_strategy="preallocated")
         ),
         {},
         "coupling 'delayed'",
@@ -484,6 +511,9 @@ def _gain_loss(f, config):
 
 
 TRANSFORMS = {
+    "pmap_grad": lambda loss, gains: jax.pmap(jax.value_and_grad(loss))(
+        gains[: jax.local_device_count()]
+    ),
     "vmap_grad": lambda loss, gains: jax.vmap(jax.grad(loss))(gains),
     "grad_sum_vmap": lambda loss, gains: jax.grad(lambda g: jnp.sum(jax.vmap(loss)(g)))(
         gains
@@ -493,7 +523,8 @@ TRANSFORMS = {
 
 
 @pytest.mark.parametrize(
-    "transform,horizon", [("vmap_grad", None), ("grad_sum_vmap", 4), ("jacrev", None)]
+    "transform,horizon",
+    [("pmap_grad", None), ("vmap_grad", None), ("grad_sum_vmap", 4), ("jacrev", None)],
 )
 def test_supported_transformations_match_autodiff(transform, horizon):
     graph = _graph("dense")
