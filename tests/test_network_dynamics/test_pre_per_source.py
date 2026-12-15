@@ -39,6 +39,7 @@ from tvboptim.experimental.network_dynamics.coupling import (
     SumLinearCoupling,
     TanhCoupling,
 )
+from tvboptim.experimental.network_dynamics.coupling._history import message_reads
 from tvboptim.experimental.network_dynamics.dynamics.tvb import (
     JansenRit,
     Kuramoto,
@@ -143,35 +144,35 @@ def _prepared(coupling, dynamics, graph, name):
     ids=[c[0] for c in INSTANT] + [type(c).__name__ for c in DELAYED],
 )
 def test_per_source_rule_follows_declared_flags(coupling):
-    local_without_split = coupling.PRE_USES_LOCAL and not coupling._pre_separable()
-    expected = not (local_without_split or coupling.EDGE_PARAMS)
-    assert coupling._pre_per_source(coupling.params, sparse=False) == expected
+    if isinstance(coupling, (KuramotoCoupling, DelayedKuramotoCoupling)):
+        expected = "split"
+    elif coupling.PRE_USES_LOCAL or coupling.EDGE_PARAMS:
+        expected = "edge"
+    else:
+        expected = "source"
+    assert coupling._pre_mode(coupling.params, sparse=False) == expected
 
 
-PER_SOURCE_INSTANT = [
-    c for c in INSTANT if c[2]()._pre_per_source(c[2]().params, sparse=False)
-]
+PER_SOURCE_INSTANT = [case for case in INSTANT if case[0] != "difference"]
 
 
 @pytest.mark.parametrize("graph_kind", ["dense", "sparse"])
 @pytest.mark.parametrize(
     "case", PER_SOURCE_INSTANT, ids=[c[0] for c in PER_SOURCE_INSTANT]
 )
-def test_instantaneous_per_source_path_matches_edge_path(case, graph_kind):
+def test_instantaneous_per_source_path_matches_edge_path(case, graph_kind, monkeypatch):
     _, dynamics_cls, make_coupling = case
     coupling = make_coupling()
     graph = _graph(graph_kind)
     data, coupling_state, state = _prepared(coupling, dynamics_cls(), graph, "instant")
 
-    def run(st, p, per_source):
-        coupling._pre_per_source = lambda *a, **k: per_source
-        try:
-            return coupling.compute(0.0, st, data, coupling_state, p, graph)
-        finally:
-            del coupling._pre_per_source
+    def run(st, p):
+        return coupling.compute(0.0, st, data, coupling_state, p, graph)
 
-    node, node_vjp = jax.vjp(lambda st, p: run(st, p, True), state, coupling.params)
-    edge, edge_vjp = jax.vjp(lambda st, p: run(st, p, False), state, coupling.params)
+    assert coupling._pre_mode(coupling.params, graph_kind == "sparse") != "edge"
+    node, node_vjp = jax.vjp(run, state, coupling.params)
+    monkeypatch.setattr(coupling, "_pre_mode", lambda *args: "edge")
+    edge, edge_vjp = jax.vjp(run, state, coupling.params)
     np.testing.assert_allclose(np.asarray(node), np.asarray(edge), rtol=1e-12)
     ct = jnp.asarray(np.random.default_rng(2).normal(size=node.shape))
     for a, b in zip(jax.tree.leaves(node_vjp(ct)), jax.tree.leaves(edge_vjp(ct))):
@@ -275,13 +276,13 @@ def test_post_only_parameter_shape_keeps_per_source_path():
     may have any shape."""
     coupling = SigmoidalJansenRit(source=["y1", "y2"])
     params = Bunch({**coupling.params, "G": jnp.ones((1, N_NODES))})
-    assert coupling._pre_per_source(params, sparse=False)
-    assert coupling._pre_per_source(params, sparse=True)
+    assert coupling._pre_mode(params, sparse=False) == "source"
+    assert coupling._pre_mode(params, sparse=True) == "source"
     per_target = Bunch({**coupling.params, "midpoint": jnp.full((N_NODES, 1), 6.0)})
-    assert not coupling._pre_per_source(per_target, sparse=False)
+    assert coupling._pre_mode(per_target, sparse=False) == "edge"
     per_source = Bunch({**coupling.params, "midpoint": jnp.full((N_NODES,), 6.0)})
-    assert coupling._pre_per_source(per_source, sparse=False)
-    assert not coupling._pre_per_source(per_source, sparse=True)
+    assert coupling._pre_mode(per_source, sparse=False) == "source"
+    assert coupling._pre_mode(per_source, sparse=True) == "edge"
 
 
 # ---------------------------------------------------------------------------
@@ -427,7 +428,7 @@ def test_which_delayed_couplings_store_messages(coupling, stores):
 
 
 class _RawWriter(DelayedLinearCoupling):
-    """Opted-in custom ``pre`` with its own writer that stores raw states."""
+    """Custom ``pre`` with a writer that stores raw states."""
 
     PRE_PARAMS = ()
 
@@ -440,7 +441,7 @@ class _RawWriter(DelayedLinearCoupling):
 
 
 class _DoublingSignalWriter(DelayedLinearCoupling):
-    """Opted-in nonlinear ``pre`` whose low-level writer doubles its input:
+    """Nonlinear ``pre`` whose low-level writer doubles its input:
     storing would turn ``(2 s)^2`` into ``2 s^2``."""
 
     PRE_PARAMS = ()
@@ -454,12 +455,20 @@ class _DoublingSignalWriter(DelayedLinearCoupling):
         )
 
 
+class _RawReader(DelayedLinearCoupling):
+    def _compute_from_history(
+        self, local_states, coupling_data, coupling_state, params, graph
+    ):
+        return coupling_state.history[-1]
+
+
 WRITERS = [_RawWriter, _DoublingSignalWriter]
 
 
 @pytest.mark.parametrize(
     "coupling",
     [
+        _RawReader(source="x"),
         _RawWriter(source="x"),
         _DoublingSignalWriter(source="x"),
         DelayedSigmoidalJansenRit(source=["y1", "y2"], buffer_strategy="preallocated"),
@@ -468,6 +477,7 @@ WRITERS = [_RawWriter, _DoublingSignalWriter]
         ),
     ],
     ids=[
+        "custom_reader",
         "custom_writer",
         "custom_signal_writer",
         "preallocated",
@@ -533,7 +543,8 @@ def test_extreme_unread_history_keeps_gradient_finite():
 # ---------------------------------------------------------------------------
 
 SEPARABLE = [
-    c for c in [make() for _, _, make in INSTANT] + DELAYED if c._pre_separable()
+    KuramotoCoupling(source="theta", local="theta"),
+    DelayedKuramotoCoupling(source="theta", local="theta"),
 ]
 
 
@@ -567,13 +578,20 @@ def test_subclass_changing_pre_drops_inherited_split():
         def pre(self, delayed_states, local_states, params):
             return jnp.tanh(delayed_states - local_states)
 
-    assert DelayedKuramotoCoupling(source="theta", local="theta")._pre_separable()
-    assert not Tanh(source="theta", local="theta")._pre_separable()
+    class Partial(Tanh):
+        pre_source = DelayedKuramotoCoupling.pre_source
+
+    for cls in (Tanh, Partial):
+        coupling = cls(source="theta", local="theta")
+        assert coupling._pre_mode(coupling.params, sparse=False) == "edge"
 
 
 def test_subclass_changing_pre_drops_inherited_declarations():
     """``PRE_PARAMS`` describes one ``pre``: a subclass that replaces ``pre``
     does not inherit it."""
+
+    # Exercise subclass creation after the parent ABC cache has been populated.
+    assert issubclass(DelayedSigmoidalJansenRit, DelayedSigmoidalJansenRit)
 
     class Log(DelayedSigmoidalJansenRit):
         def pre(self, delayed_states, local_states, params):
@@ -583,11 +601,11 @@ def test_subclass_changing_pre_drops_inherited_declarations():
         PRE_PARAMS = ("midpoint",)
 
     base = DelayedSigmoidalJansenRit(source=["y1", "y2"])
-    assert base._pre_param_names() == ("cmax", "cmin", "midpoint", "r")
+    assert base.PRE_PARAMS == ("cmax", "cmin", "midpoint", "r")
     log = Log(source=["y1", "y2"])
-    assert set(log._pre_param_names()) == set(log.params)
+    assert log.PRE_PARAMS is None
     declared = LogDeclared(source=["y1", "y2"])
-    assert declared._pre_param_names() == ("midpoint",)
+    assert declared.PRE_PARAMS == ("midpoint",)
 
 
 @pytest.mark.parametrize("names", [("missing",), ["G"], ("G", "G")])
@@ -703,7 +721,8 @@ def test_split_matches_edge_pre_in_simulation(graph_kind, a):
         return np.asarray(f(config).ys)
 
     split = _ScaledProductSplit(source="x", local="x", a=a)
-    assert split._pre_split(split.params, graph_kind != "dense") == (jnp.size(a) == 1)
+    expected = "split" if jnp.size(a) == 1 else "edge"
+    assert split._pre_mode(split.params, graph_kind != "dense") == expected
     np.testing.assert_allclose(
         run(_ScaledProductSplit), run(_ScaledProduct), rtol=1e-11, atol=1e-13
     )
@@ -821,7 +840,7 @@ def test_pre_params_of_parent_not_validated_for_new_pre():
             return jnp.tanh(delayed_states[:1] - delayed_states[1:2])
 
     coupling = Gain(source=["y1", "y2"])
-    assert coupling._pre_param_names() == ("G",)
+    assert coupling.PRE_PARAMS is None
     network = Network(JansenRit(), {"delayed": coupling}, _graph("dense", True))
     prepare(network, Heun(), t0=0.0, t1=DT, dt=DT)
 
@@ -861,49 +880,34 @@ def test_stored_messages_detach_unread_rows(buffer, monkeypatch):
     _assert_matches_raw_history(monkeypatch, run)
 
 
-@pytest.mark.parametrize("n_steps", [1, 4, 30])
 @pytest.mark.parametrize("graph_kind", ["dense", "sparse"])
-def test_rows_read_matches_enumeration(graph_kind, n_steps):
-    """Row ``u`` of source ``j`` is read iff an edge leaving ``j`` with delay
-    ``d`` steps has ``0 <= u + d <= n_steps - 1``."""
-    rng = np.random.default_rng(3)
-    weights = _weights()
-    delays = jnp.where(weights > 0, DT * rng.integers(0, 9, weights.shape), 0.0)
-    dense = DenseDelayGraph(weights, jnp.asarray(delays))
-    graph = dense if graph_kind == "dense" else SparseDelayGraph.from_dense(dense, 0.0)
-    coupling = DelayedLinearCoupling(source="x")
-    data, state, _ = _prepared(coupling, Linear(), graph, "delayed")
-    data, _ = coupling._store_messages(
-        data, state, coupling.params, graph, truncated=False, n_steps=n_steps
-    )
-    steps = np.asarray(data.delay_steps)
-    if graph_kind == "dense":
-        edges = [(j, steps[i, j]) for i in range(N_NODES) for j in range(N_NODES)]
-    else:
-        sources = np.asarray(graph.edge_indices[:, 1])
-        edges = list(zip(sources, steps))
-    rows = np.arange(-int(data.max_delay_steps), n_steps + 1)
-    expected = np.array(
-        [
-            [
-                any(j == src and 0 <= u + d <= n_steps - 1 for src, d in edges)
-                for j in range(N_NODES)
-            ]
-            for u in rows
-        ]
-    )
-    np.testing.assert_array_equal(
-        np.asarray(coupling._rows_read(data, jnp.asarray(rows))), expected
-    )
-    written = rows >= 1
-    np.testing.assert_array_equal(
-        np.asarray(
-            jax.vmap(lambda u: coupling._written_row_read(data, u))(
-                jnp.asarray(rows[written])
-            )
-        ),
-        expected[written],
-    )
+def test_rows_read_matches_enumeration(graph_kind):
+    """Compare masks with direct enumeration, including a shifted cursor."""
+    delays = np.array([[0, 3, 5], [2, 1, 5], [5, 3, 0]])
+    source = np.arange(3)
+    if graph_kind == "sparse":
+        # No outgoing edges for source 2.
+        source = np.array([0, 0, 1])
+        delays = np.array([0, 5, 3])
+    edges = list(zip(np.broadcast_to(source, delays.shape).ravel(), delays.ravel()))
+    state = Bunch(history=jnp.zeros((6, 1, 3)), write_idx=jnp.int32(2))
+    for n_steps in (0, 1, 4, 30):
+        initial, last = message_reads(
+            state, jnp.asarray(delays), jnp.asarray(source), n_steps
+        )
+        expected = np.zeros((6, 3), dtype=bool)
+        written = np.zeros((n_steps, 3), dtype=bool)
+        for t in range(n_steps):
+            for j, delay in edges:
+                row = t - delay
+                if row <= 0:
+                    expected[(2 - 1 + row) % 6, j] = True
+                else:
+                    written[row - 1, j] = True
+        np.testing.assert_array_equal(initial, expected)
+        np.testing.assert_array_equal(
+            np.arange(1, n_steps + 1)[:, None] <= np.asarray(last), written
+        )
 
 
 # ---------------------------------------------------------------------------
