@@ -12,6 +12,7 @@ import jax.numpy as jnp
 
 from ..core.bunch import Bunch
 from .base import AbstractSolver
+from .gradient import Autodiff, DelayAdjoint, GradientMethod
 
 
 def _tree_add_scaled(state, derivative, scale, noise_sample=0.0):
@@ -73,6 +74,7 @@ class NativeSolver(AbstractSolver):
             "block_size",
             "recompute_coupling_per_stage",
             "grad_horizon",
+            "gradient",
             "stage_time_centroid",
         }
     )
@@ -96,9 +98,13 @@ class NativeSolver(AbstractSolver):
         block_size: int | None = None,
         recompute_coupling_per_stage: bool = False,
         grad_horizon: int | None = None,
+        gradient: GradientMethod | None = None,
     ):
         """
         Args:
+            gradient: How reverse-mode gradients are computed through the
+                simulation: ``Autodiff()`` (default) or ``DelayAdjoint()``. See
+                ``solvers.gradient``.
             recompute_coupling_per_stage: If False (default), coupling
                 inputs are evaluated once per step at ``(t, y_n)`` and held
                 constant across all solver stages (Heun's
@@ -171,46 +177,29 @@ class NativeSolver(AbstractSolver):
                 ``n_steps``). Blocking still works correctly with
                 ``preallocated``, but the practical memory win is much
                 smaller because the carry itself dominates.
-            grad_horizon: If None (default), the gradient is exact over the
-                whole rollout. If an int ``W``, the integration runs as an
-                outer scan over windows of ``W`` steps with the carry
-                gradient severed (``jax.lax.stop_gradient``) at each window
-                boundary: truncated backpropagation through time. Credit is
-                assigned only within a window, so the backward ``T`` in the
-                ``exp(T·Lambda)`` sensitivity growth becomes ``W·dt`` instead
-                of the full horizon. The forward rollout is unchanged and
-                bit-exact when the noise realization is fixed (including
-                keeping ``block_size`` fixed); only the backward pass differs.
-
-                ``grad_horizon`` and ``block_size`` are independent and
-                nest. ``block_size`` is a *memory* granularity (how big a
-                block to rematerialize on the backward pass, set by available
-                RAM); ``grad_horizon`` is the *gradient horizon* (how far back
-                credit is assigned, set by the slowest timescale of interest).
-                The two block sizes are not the same number. When both are set,
-                ``block_size`` tiles ``grad_horizon`` (each window is
-                rematerialized as ``W / block_size`` blocks); the clean case is
-                ``W % block_size == 0`` and ``n_steps % W == 0``, with
-                remainders handled by a tail scan.
-
-                Severing the carry bounds the gradient horizon but does **not**
-                by itself bound activation memory: the full output is still
-                stacked and the loss taped over the whole rollout. For a long
-                rollout that needs both a bounded horizon and bounded memory,
-                set both knobs (``grad_horizon`` for the horizon,
-                ``block_size`` for memory within it). ``grad_horizon`` set
-                with ``block_size=None`` is a gradient-stability fix only.
-
-                TBPTT biases toward fast timescales: any credit assignment
-                longer than ``W·dt`` is zeroed, so too short a window can null
-                the gradient of genuinely slow parameters. The window is a real
-                hyperparameter. For SDEs it is well-defined because noise is
-                fixed per call (common random numbers), so each window is a
-                deterministic map given its noise.
+            grad_horizon: Shorthand for ``gradient=Autodiff(horizon=...)``:
+                truncated backpropagation through time over windows of this
+                many steps. See ``Autodiff``.
         """
+        if gradient is None:
+            gradient = Autodiff(horizon=grad_horizon)
+        elif not isinstance(gradient, (Autodiff, DelayAdjoint)):
+            raise TypeError(
+                f"gradient must be Autodiff() or DelayAdjoint(), got {gradient!r}"
+            )
+        elif grad_horizon is not None:
+            raise ValueError(
+                "grad_horizon cannot be combined with gradient=; pass the "
+                "horizon to the method, e.g. gradient=Autodiff(horizon=...)"
+            )
         self.block_size = block_size
         self.recompute_coupling_per_stage = recompute_coupling_per_stage
-        self.grad_horizon = grad_horizon
+        self.gradient = gradient
+
+    @property
+    def grad_horizon(self):
+        """Truncation window of the gradient method (None if exact)."""
+        return self.gradient.horizon
 
     def step(
         self,
@@ -542,6 +531,10 @@ class BoundedSolver(NativeSolver):
     @property
     def grad_horizon(self):
         return self.base_solver.grad_horizon
+
+    @property
+    def gradient(self):
+        return self.base_solver.gradient
 
     @property
     def stage_time_centroid(self):

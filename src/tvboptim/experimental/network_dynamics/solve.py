@@ -39,6 +39,7 @@ from .result import (
     wrap_native_result,
 )
 from .solvers.diffrax import DiffraxSolver
+from .solvers.gradient import _prepare_gradient
 from .solvers.native import NativeSolver
 from .utils.history import extract_history_window
 
@@ -1953,6 +1954,7 @@ def prepare(
             n_nodes=network.n_nodes,
         )
 
+    _, _f.gradient = _prepare_gradient(solver, heterogeneous_delays=has_delays)
     return _f, config
 
 
@@ -2098,7 +2100,7 @@ def prepare(
     )
 
     def compute_all_couplings(
-        t, network_state, coupling_state_dict, config, coupling_data_dict
+        t, network_state, coupling_state_dict, config, coupling_data_dict, injected=None
     ):
         """Pre-compiled closure for coupling computation.
 
@@ -2107,6 +2109,8 @@ def prepare(
         Args:
             config: Config containing coupling parameters to use
             coupling_data_dict: Per-coupling data (enriched by precompute if applicable)
+            injected: Optional per-stage functions for couplings managed by
+                the caller. Each function receives the current dynamics state.
         """
         coupling_inputs = Bunch()
 
@@ -2115,6 +2119,8 @@ def prepare(
                 # Missing coupling - use zeros
                 n_dims = network.dynamics.COUPLING_INPUTS[name]
                 coupling_inputs[name] = jnp.zeros((n_dims, n_nodes))
+            elif injected is not None and name in injected:
+                coupling_inputs[name] = injected[name](network_state)
             else:
                 # Compute coupling using enriched data and graph
                 data = coupling_data_dict[name]
@@ -2140,15 +2146,17 @@ def prepare(
     ]
 
     def update_all_coupling_states(
-        coupling_state_dict, new_network_state, coupling_data_dict
+        coupling_state_dict, new_network_state, coupling_data_dict, skip=()
     ):
         """Pre-compiled closure for coupling state updates.
 
-        Avoids method calls and dict iterations in scan loop.
+        The caller owns the state of any coupling named in ``skip``.
         """
         new_states = Bunch()
 
         for name, coupling, _ in update_list:
+            if name in skip:
+                continue
             data = coupling_data_dict[name]
             new_states[name] = coupling.update_state(
                 data,
@@ -2314,6 +2322,10 @@ def prepare(
         )
         config.monitor = _snapshot(prepared_observation.params)
 
+    execute, gradient_choice = _prepare_gradient(
+        solver, network, n_steps=n_steps, reduce=reduce
+    )
+
     def _f(config):
         """Pure integration function."""
         state0 = config.initial_state.copy()
@@ -2371,12 +2383,14 @@ def prepare(
         else:
             noise_samples_all = None
 
-        def op(state, inputs):
+        def op(state, inputs, injected=None):
             """Single integration step.
 
             Args:
                 state: Bunch(dynamics=network_state, coupling=coupling_state_dict, external=external_state_dict)
                 inputs: (t, noise_slice) for SDE or just t for ODE
+                injected: Optional per-stage functions. The caller handles
+                    state updates for these couplings.
 
             Returns:
                 (next_state, output) tuple for scan
@@ -2398,7 +2412,7 @@ def prepare(
             # stage's (time, state); see NativeSolver for the order trade-off.
             if not recompute_coupling_per_stage:
                 frozen_coupling_inputs = compute_all_couplings(
-                    t, state.dynamics, state.coupling, config, enriched
+                    t, state.dynamics, state.coupling, config, enriched, injected
                 )
 
             # Inline dynamics wrapper to avoid extra function creation.
@@ -2407,7 +2421,12 @@ def prepare(
             def wrapped_dynamics(t_inner, network_state, params_dynamics):
                 if recompute_coupling_per_stage:
                     coupling_inputs = compute_all_couplings(
-                        t_inner, network_state, state.coupling, config, enriched
+                        t_inner,
+                        network_state,
+                        state.coupling,
+                        config,
+                        enriched,
+                        injected,
                     )
                 else:
                     coupling_inputs = frozen_coupling_inputs
@@ -2448,7 +2467,10 @@ def prepare(
 
             # Use pre-compiled closure for coupling state updates
             next_coupling_state_dict = update_all_coupling_states(
-                state.coupling, next_dynamics_state, enriched
+                state.coupling,
+                next_dynamics_state,
+                enriched,
+                skip=tuple(injected) if injected is not None else (),
             )
 
             # Use pre-compiled closure for external state updates
@@ -2485,45 +2507,62 @@ def prepare(
         else:
             scan_inputs = (time_steps, noise_samples_all)
 
-        # Temporal observations integrate and transform within the same
-        # checkpointed block. Raw output and the temporary reducer API retain
-        # their established run_scan path.
-        if prepared_observation is not None:
-            _final_state, res = _run_observed_scan(
-                op,
-                state0,
-                scan_inputs,
-                n_steps,
-                solver,
-                prepared_observation,
-                config.monitor,
-                observation_sample,
-                type(observe).__name__,
-                window_size=observation_window,
-                noise_gen=noise_gen,
+        def finish(raw=None):
+            # A method returning a raw trajectory can reuse the same monitor
+            # windows and gradient cuts by passing each output through unchanged.
+            if prepared_observation is not None:
+                if raw is None:
+                    observed_op, observed_state0, observed_inputs = (
+                        op,
+                        state0,
+                        scan_inputs,
+                    )
+                else:
+                    observed_op = lambda state, out: (state, out)  # noqa: E731
+                    observed_state0, observed_inputs = jnp.zeros(()), raw
+                _final_state, res = _run_observed_scan(
+                    observed_op,
+                    observed_state0,
+                    observed_inputs,
+                    n_steps,
+                    solver,
+                    prepared_observation,
+                    config.monitor,
+                    observation_sample,
+                    type(observe).__name__,
+                    window_size=observation_window,
+                    noise_gen=noise_gen if raw is None else None,
+                )
+                return _wrap_observation_result(res, t0, prepared_observation)
+
+            if raw is not None:
+                return wrap_native_result(
+                    raw, t0, t1, dt, variable_names=variable_names
+                )
+
+            fold = _reduce_fold(reduce, variable_names, n_nodes, n_steps)
+            final_carry, res = run_scan(
+                op, state0, scan_inputs, n_steps, solver, fold=fold, noise_gen=noise_gen
             )
-            return _wrap_observation_result(res, t0, prepared_observation)
 
-        fold = _reduce_fold(reduce, variable_names, n_nodes, n_steps)
-        final_carry, res = run_scan(
-            op, state0, scan_inputs, n_steps, solver, fold=fold, noise_gen=noise_gen
-        )
+            # With a reducer, return the finalized aggregate rather than a
+            # trajectory. Blocked: acc is threaded in the (state, acc) carry.
+            # Monolithic (block_size=None): fold the stacked trajectory once (the
+            # degenerate single-block / post-hoc case, no memory win).
+            if reduce is not None:
+                _init, update, finalize = reduce
+                if solver.block_size is None:
+                    acc = update(fold[0], res)
+                else:
+                    acc = final_carry[1]
+                return finalize(acc)
 
-        # With a reducer, return the finalized aggregate rather than a
-        # trajectory. Blocked: acc is threaded in the (state, acc) carry.
-        # Monolithic (block_size=None): fold the stacked trajectory once (the
-        # degenerate single-block / post-hoc case, no memory win).
-        if reduce is not None:
-            _init, update, finalize = reduce
-            if solver.block_size is None:
-                acc = update(fold[0], res)
-            else:
-                acc = final_carry[1]
-            return finalize(acc)
+            # Wrap result for consistency
+            return wrap_native_result(res, t0, t1, dt, variable_names=variable_names)
 
-        # Wrap result for consistency
-        return wrap_native_result(res, t0, t1, dt, variable_names=variable_names)
+        return execute(op, state0, scan_inputs, config, enriched, finish)
 
+    _f.gradient = gradient_choice
     return _f, config
 
 
@@ -3204,6 +3243,7 @@ def prepare(
             return finalize(acc)
         return wrap_native_result(res, t0, t1, dt, variable_names=variable_names)
 
+    _, _f.gradient = _prepare_gradient(solver)
     return _f, config
 
 

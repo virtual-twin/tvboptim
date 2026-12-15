@@ -1432,6 +1432,18 @@ class DelayedCoupling(PrePostCoupling):
         """Transport delayed canonical signals from a prepared route history."""
         from ..graph.sparse import SparseGraph
 
+        mode = self._pre_mode(params, isinstance(graph, SparseGraph))
+        summed = self._reduce_history(
+            local_states, coupling_data, coupling_state, params, graph, mode
+        )
+        return self._post_summed(summed, local_states, params, mode)
+
+    def _reduce_history(
+        self, local_states, coupling_data, coupling_state, params, graph, mode
+    ):
+        """Gather and sum delayed messages before target-local processing."""
+        from ..graph.sparse import SparseGraph
+
         sparse = isinstance(graph, SparseGraph)
         endpoints = _sparse_endpoints(coupling_data, graph) if sparse else None
         source = endpoints[1] if sparse else jnp.arange(graph.weights.shape[1])
@@ -1442,17 +1454,15 @@ class DelayedCoupling(PrePostCoupling):
             source,
             interpolate=self._interpolating,
         )
-        mode = self._pre_mode(params, sparse)
         if coupling_data.get("stores_messages", False):
             messages = incoming
         else:
             messages = self._edge_messages(
                 incoming, local_states, params, coupling_data, endpoints, mode
             )
-        summed = _sum_edge_messages(
+        return _sum_edge_messages(
             messages, graph, coupling_data.get("_source_mask"), endpoints
         )
-        return self._post_summed(summed, local_states, params, mode)
 
     @classmethod
     def _uses_standard_history(cls) -> bool:
@@ -1529,18 +1539,25 @@ class DelayedCoupling(PrePostCoupling):
         Returns:
             New Bunch with updated history buffer (and write_idx for non-roll)
         """
-        signal = new_state[coupling_data.incoming_indices]
         stored = coupling_data.get("stores_messages", False)
-        if stored:
-            read = coupling_state.next_row <= coupling_data.last_read_row
-            signal = self._source_messages(signal, coupling_data.message_params, read)
-
+        signal = self._transmitted(
+            coupling_data, new_state, coupling_state.get("next_row")
+        )
         updated = self._update_history_from_signal(
             coupling_data, coupling_state, signal
         )
         if stored:
             updated.next_row = coupling_state.next_row + 1
         return updated
+
+    def _transmitted(self, data, new_state, row):
+        """Compute the row written after an accepted step."""
+        signal = new_state[data.incoming_indices]
+        if data.get("stores_messages", False):
+            return self._source_messages(
+                signal, data.message_params, row <= data.last_read_row
+            )
+        return signal
 
     def _update_history_from_signal(
         self,
