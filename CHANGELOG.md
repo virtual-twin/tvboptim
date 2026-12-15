@@ -8,6 +8,11 @@ aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Native solvers accept `gradient=Autodiff()` (default) or experimental
+  `gradient=DelayAdjoint()` for reverse-mode fitting with circular delayed
+  couplings. Both support a gradient horizon. Inspect `model.gradient` for
+  the prepared method, accelerated couplings and fallback reason.
+
 - Delayed couplings can store `pre(s)` in their history instead of the source
   states, so `pre()` runs once per source and step instead of once per
   connection. This applies to eligible circular and rolling histories

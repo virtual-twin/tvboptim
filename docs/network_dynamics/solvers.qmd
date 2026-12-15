@@ -353,6 +353,74 @@ and compute FC or other statistics from the returned signal.
 
 ---
 
+### Gradient methods
+
+A solver defines how a simulation evolves. A gradient method defines how
+we differentiate it. Native solvers default to `Autodiff()`, which supports
+forward and reverse mode and all the solver options above. For reverse-mode
+fits of delayed networks, try `DelayAdjoint()`.
+
+```{python}
+from tvboptim.experimental.network_dynamics import prepare
+from tvboptim.experimental.network_dynamics.coupling import DelayedLinearCoupling
+from tvboptim.experimental.network_dynamics.graph import DenseDelayGraph
+from tvboptim.experimental.network_dynamics.solvers import DelayAdjoint
+
+delayed_network = Network(
+    dynamics=ReducedWongWang(),
+    coupling={"delayed": DelayedLinearCoupling(source="S", G=0.1)},
+    graph=DenseDelayGraph(weights, delays=2.0 * weights),
+)
+solver = Heun(gradient=DelayAdjoint(on_unsupported="error"))
+model, config = prepare(delayed_network, solver, t0=0.0, t1=10.0, dt=0.1)
+print(model.gradient)
+print(model.gradient.accelerated)  # names of the specialized couplings
+```
+
+A delay sends a signal to receivers at later steps. In reverse, the
+adjoint gathers the contributions from those steps into the gradient of
+the original signal. This can reduce memory and runtime by avoiding a
+full history gradient at every step. Both methods compute the same
+derivative up to floating-point rounding.
+
+Both methods default to the full rollout. A finite `horizon` cuts gradients
+at fixed window starts, including the first step. The initial state and
+history then receive no gradient. For example, `Heun(grad_horizon=500)`
+is shorthand for `Heun(gradient=Autodiff(horizon=500))`. To use the same
+windows with the adjoint, pass `gradient=DelayAdjoint(horizon=500)`.
+
+| Feature | Autodiff | DelayAdjoint |
+| --- | --- | --- |
+| `grad`, `jacrev`, `vmap`, `jax.hessian` | yes | yes |
+| `jvp`, `jacfwd`, `linearize` on the simulation | yes | no |
+| Recompute coupling per stage | yes | yes |
+| Linear interpolation and delay gradients | yes | yes |
+| Temporal observations | yes | yes, retains raw output |
+| `block_size`, legacy `reduce`, heterogeneous networks | yes | no |
+
+The experimental adjoint supports standard delayed couplings with circular
+history. The source transform may read edge parameters. A target-dependent
+transform requires a separable `pre_source` and `pre_target`, as in Kuramoto.
+The [coupling guide](coupling.qmd) describes the declarations and the
+finite-derivative requirement on unread inputs.
+
+Instantaneous couplings and independent custom couplings such as
+`SubspaceCoupling` can run alongside supported delayed couplings. Ordinary
+autodiff handles their updates and retains their state. A large regional
+history can therefore still dominate memory. An unsupported delayed
+coupling, including a subclass that replaces the standard history operations,
+causes the whole solve to fall back to `Autodiff` with the same horizon.
+
+By default, fallback emits a warning. Set `on_unsupported="error"` to
+require support. A model with only standard instantaneous couplings uses
+ordinary autodiff silently. The report in `model.gradient` describes the
+choice at preparation. Changing parameter shapes can trigger a new JAX
+trace. If the new shapes invalidate the source/target split, that call
+warns and falls back or raises according to the same policy. The report
+stays unchanged.
+
+---
+
 ## Diffrax Solvers (Advanced)
 
 For advanced use cases, TVB-Optim supports [Diffrax](https://docs.kidger.site/diffrax/), a JAX library for differential equations that adds implicit methods, adaptive stepping, and stepsize controllers.

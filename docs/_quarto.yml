@@ -258,6 +258,9 @@ quartodoc:
         - Heun
         - RungeKutta4
         - BoundedSolver
+        - Autodiff
+        - DelayAdjoint
+        - GradientChoice
     - title: Prepare
       desc: The unified interface for preparing experiments and networks for simulation
       contents:
