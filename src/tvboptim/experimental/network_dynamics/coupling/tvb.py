@@ -59,7 +59,6 @@ class SigmoidalJansenRit(InstantaneousCoupling):
         midpoint=6.0,
         r=0.56,
     )
-    PRE_PER_SOURCE = True
     PRE_PARAMS = ("cmax", "cmin", "midpoint", "r")
 
     def pre(
@@ -156,7 +155,6 @@ class DelayedSigmoidalJansenRit(DelayedCoupling):
         midpoint=6.0,
         r=0.56,
     )
-    PRE_PER_SOURCE = True
     PRE_PARAMS = ("cmax", "cmin", "midpoint", "r")
 
     def pre(

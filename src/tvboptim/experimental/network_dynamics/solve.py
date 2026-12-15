@@ -2336,6 +2336,7 @@ def prepare(
                     config.coupling[name],
                     config.graph,
                     truncated=solver.grad_horizon is not None,
+                    n_steps=n_steps,
                 )
         # Resolve derived parameters once per solve; the solver forwards the
         # resolved values to every stage.

@@ -10,10 +10,12 @@ aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Delayed couplings can store `pre(s)` in their history instead of the source
   states, so `pre()` runs once per source and step instead of once per
-  connection, in the forward pass and in every gradient. Couplings opt in with
-  `PRE_PER_SOURCE = True`; all built-ins whose `pre()` reads only the source
-  do. `PRE_PARAMS` lists the parameters `pre()` reads, so parameters used only
-  in `post()` may have any shape.
+  connection. This applies to eligible circular and rolling histories
+  with nearest reads and no gradient horizon. Unread source values are
+  detached before `pre()`. Custom transformations should have finite
+  parameter derivatives even on unused history values.
+  `PRE_PARAMS` lists the parameters `pre()` reads, so parameters used only in
+  `post()` may have any shape.
 - Separable target-dependent `pre()`: a coupling can declare `pre_source` and
   `pre_target` to keep the per-source path. `KuramotoCoupling` and
   `DelayedKuramotoCoupling` declare it.

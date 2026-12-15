@@ -50,7 +50,6 @@ class LinearCoupling(InstantaneousCoupling):
 
     N_OUTPUT_STATES = PER_SOURCE
     DEFAULT_PARAMS = Bunch(G=1.0, b=0.0)
-    PRE_PER_SOURCE = True
     PRE_PARAMS = ()
 
     # No pre() override: the default identity runs on source-node messages.
@@ -106,7 +105,6 @@ class SumLinearCoupling(LinearCoupling):
     """
 
     N_OUTPUT_STATES = 1
-    PRE_PER_SOURCE = True
     PRE_PARAMS = ()
 
     def pre(
@@ -259,7 +257,6 @@ class SigmoidCoupling(InstantaneousCoupling):
 
     N_OUTPUT_STATES = PER_SOURCE
     DEFAULT_PARAMS = Bunch(G=1.0, a=1.0, b=0.0, slope=1.0, midpoint=0.0)
-    PRE_PER_SOURCE = True
     PRE_PARAMS = ()
 
     def post(
@@ -313,7 +310,6 @@ class TanhCoupling(InstantaneousCoupling):
 
     N_OUTPUT_STATES = PER_SOURCE
     DEFAULT_PARAMS = Bunch(G=0.5, scale=2.0)
-    PRE_PER_SOURCE = True
     PRE_PARAMS = ()
 
     def post(
@@ -365,7 +361,6 @@ class DelayedLinearCoupling(DelayedCoupling):
 
     N_OUTPUT_STATES = PER_SOURCE
     DEFAULT_PARAMS = Bunch(G=1.0, b=0.0)
-    PRE_PER_SOURCE = True
     PRE_PARAMS = ()
 
     def post(
@@ -409,7 +404,6 @@ class DelayedSumLinearCoupling(DelayedLinearCoupling):
     """
 
     N_OUTPUT_STATES = 1
-    PRE_PER_SOURCE = True
     PRE_PARAMS = ()
 
     def pre(
@@ -515,7 +509,6 @@ class DelayedSigmoidCoupling(DelayedCoupling):
 
     N_OUTPUT_STATES = PER_SOURCE
     DEFAULT_PARAMS = Bunch(G=1.0, slope=1.0, midpoint=0.0)
-    PRE_PER_SOURCE = True
     PRE_PARAMS = ()
 
     def post(

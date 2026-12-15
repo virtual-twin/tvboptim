@@ -219,19 +219,41 @@ A custom coupling whose `pre()` combines states sets `N_OUTPUT_STATES` to the nu
 
 # Node and Edge Message Paths
 
-The framework selects the scalable transport representation from the coupling contract:
+A coupling author can describe the transformation without knowing how a gradient method works. For standard couplings, define `pre()` on incoming messages and `post()` on the weighted sum. The library handles graph layout and history. For a different state transition or transport operation, implement `AbstractCoupling` directly using `prepare()`, `precompute()`, `compute()` and `update_state()`. For example, `SubspaceCoupling` aggregates nodes into regions before applying its inner coupling.
 
-- Incoming-only instantaneous coupling without edge parameters transforms one value per source node. Dense graphs reduce with `messages @ weights.T`; sparse graphs gather the transformed source values at stored edges and reduce by target.
-- Delays, target-local operands (`PRE_USES_LOCAL = True`), declared `EDGE_PARAMS`, or a parameter shaped for the edge grid require an aligned message per connection. Sparse graphs execute these as `[channels, E]`, while dense graphs use `[channels, N_target, N_source]`.
+- An instantaneous source-only transformation can run once per source. Dense graphs reduce with `messages @ weights.T`. Sparse graphs gather the transformed values at stored edges and reduce by target.
+- Delays require a history lookup per connection. The lookup can retrieve either raw states or transformed messages.
+- Target-dependent transformations normally run per connection, with an exception for the separable case below. Declared `EDGE_PARAMS` always require aligned edge messages.
 
-Parameters of `pre()` broadcast against the messages: on dense graphs a scalar or a per-source `[N]` array keeps the node path, a per-target `[N, 1]` array selects the edge path; on sparse graphs a 1-D parameter is read per stored edge (`[E]`), so only scalars keep the node path. Only the parameters listed in `PRE_PARAMS` count (all parameters if undeclared), so a gain used by `post()` may have any shape.
+Only the parameters read by `pre()` affect this choice. Declare them with `PRE_PARAMS` to exclude parameters used only by `post()`. When a subclass overrides `pre()` without its own declaration, the library conservatively checks all its parameters.
 
-A delayed coupling with `PRE_PER_SOURCE = True` stores `pre(s)` in its history instead of `s`, so `pre()` runs once per source and step rather than once per connection, also in gradients. The flag promises that `pre()` acts on each source value independently and has a finite derivative at any value, since it is also applied to values the simulation never reads. The same promise lets sparse instantaneous couplings evaluate `pre()` once per node. With a gradient horizon, couplings whose `pre()` reads parameters keep storing `s`, so those parameters keep their gradient in every window. The default identity `pre()` and all built-ins whose `pre()` reads only the source declare both attributes; a subclass that overrides `pre()` must declare them again:
+| Parameter layout | Dense graph | Sparse graph |
+| --- | --- | --- |
+| Scalar | Can run per source | Can run per source |
+| Per-source vector `[N_source]` | Can run per source | A vector is interpreted per stored edge and must match `[E]` |
+| Per-target column `[N_target, 1]` | Runs per connection | Supply values aligned to stored edges instead |
+
+Eligible delayed couplings store `pre(s)` in circular or rolling histories when reads use nearest samples and no gradient horizon is set. This evaluates `pre()` once per source and step. With a gradient horizon the history keeps raw source states so that each window can differentiate `pre()` with respect to its parameters.
+
+Per-source evaluation can visit values that never reach a receiver, including old initial history and signals written near the end of a run. The library detaches those source values before evaluating `pre()`. It preserves scalar parameters and shared coefficient vectors exactly as supplied. Keep derivatives with respect to fitted parameters finite even on unused values. For example, `sqrt(s + p)` at `s = p = 0` can give a NaN gradient for `p` even if no edge reads that value.
+
+For example, the gain `G` below can vary by target without changing how the sigmoid is evaluated.
 
 ```python
+import jax
+from tvboptim.experimental.network_dynamics import Bunch
+from tvboptim.experimental.network_dynamics.coupling import DelayedCoupling
+
+
 class MySigmoid(DelayedCoupling):
-    PRE_PER_SOURCE = True
-    PRE_PARAMS = ("r",)  # parameters pre() reads
+    DEFAULT_PARAMS = Bunch(r=1.0, G=0.5)
+    PRE_PARAMS = ("r",)
+
+    def pre(self, incoming_states, local_states, params):
+        return jax.nn.sigmoid(params.r * incoming_states)
+
+    def post(self, summed_inputs, local_states, params):
+        return params.G * summed_inputs
 ```
 
 The `pre()` body is identical in every case: it performs only elementwise math on operands the framework has already aligned. Do not add `[:, :, None]` or `[None, :, :]` reshapes. Incoming-only `pre()` receives `local=None`; `post()` continues to receive node-shaped local states.
