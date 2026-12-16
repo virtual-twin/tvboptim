@@ -104,6 +104,7 @@ class SumLinearCoupling(LinearCoupling):
     """
 
     N_OUTPUT_STATES = 1
+    PRE_PARAMS = ()
 
     def pre(
         self, incoming_states: jnp.ndarray, local_states: jnp.ndarray, params: Bunch
@@ -399,6 +400,7 @@ class DelayedSumLinearCoupling(DelayedLinearCoupling):
     """
 
     N_OUTPUT_STATES = 1
+    PRE_PARAMS = ()
 
     def pre(
         self, delayed_states: jnp.ndarray, local_states: jnp.ndarray, params: Bunch

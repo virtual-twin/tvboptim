@@ -2325,6 +2325,19 @@ def prepare(
         # This allows parameter-dependent quantities (e.g. W_eff = W * wLRE) to
         # be computed with gradient flow while avoiding per-step redundancy.
         enriched = precompute_all_couplings(config)
+        # Delayed couplings whose pre acts per source store pre(s) in the loop's
+        # history (config.initial_state keeps the source states).
+        state0.coupling = Bunch(state0.coupling)
+        for name, coupling, _ in coupling_list:
+            if isinstance(coupling, DelayedCoupling):
+                enriched[name], state0.coupling[name] = coupling._store_messages(
+                    enriched[name],
+                    state0.coupling[name],
+                    config.coupling[name],
+                    config.graph,
+                    truncated=solver.grad_horizon is not None,
+                    n_steps=n_steps,
+                )
         # Resolve derived parameters once per solve; the solver forwards the
         # resolved values to every stage.
         dynamics_params = network.dynamics.resolve_params(
