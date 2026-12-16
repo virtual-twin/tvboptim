@@ -134,16 +134,18 @@ def _prepared(make_network, graph, t1, method, *, shifted=False):
 
 # Choose one run for each interaction instead of crossing every model with
 # every layout, duration and horizon. The longest delay is ten steps.
+# Align most windows to avoid tracing a second shape for a short tail.
+# Mixed delays and partial specialization retain non-divisor horizons.
 @pytest.mark.parametrize(
     "factory,graph_kind,t1,horizon",
     [
         (_linear, "dense", 0.5, None),
-        (_jr, "sparse", 3.0, 7),
+        (_jr, "sparse", 3.0, 6),
         (_kuramoto, "dense", 3.0, 3),
         pytest.param(
             partial(_jr, cls=_CustomPreCoupling), "sparse", 0.5, None, id="custom-pre"
         ),
-        pytest.param(partial(_jr, mixed=True), "dense", 3.0, 12, id="mixed"),
+        pytest.param(partial(_jr, mixed=True), "dense", 3.0, 15, id="mixed"),
         (_noisy, "sparse", 3.0, 64),
     ],
 )
@@ -745,7 +747,7 @@ def _edge_slope_network(graph_kind, layout):
 
 @pytest.mark.parametrize(
     "graph_kind,layout,horizon",
-    [("dense", "graph", 7), ("sparse", "edges", None), ("sparse", "graph", 7)],
+    [("dense", "graph", 6), ("sparse", "edges", None), ("sparse", "graph", 6)],
 )
 def test_edge_parameters_match_autodiff(graph_kind, layout, horizon):
     network = _edge_slope_network(graph_kind, layout)
@@ -816,7 +818,7 @@ def _interpolated_edge(graph):
         ),
         (partial(_linear, interpolation="linear"), "integer", 3.0, 3, False, "sparse"),
         (partial(_jr, interpolation="linear"), "random", 0.5, None, False, "sparse"),
-        (partial(_kuramoto, interpolation="linear"), "random", 3.0, 7, True, "dense"),
+        (partial(_kuramoto, interpolation="linear"), "random", 3.0, 6, True, "dense"),
         (_interpolated_edge, "random", 3.0, None, True, "sparse"),
         (_mixed_delays, "random", 3.0, 7, False, "sparse"),
     ],
@@ -860,7 +862,7 @@ def test_interpolated_delay_gradient_is_nonzero():
 
 
 @pytest.mark.parametrize(
-    "make_network,horizon", [(_linear, None), (_jr, 4), (_interpolated_edge, 4)]
+    "make_network,horizon", [(_linear, None), (_jr, 5), (_interpolated_edge, 5)]
 )
 def test_joint_hessian_matches_autodiff(make_network, horizon):
     """Weights, gain and initial history together (mixed second derivatives)."""
@@ -1090,7 +1092,8 @@ def test_partial_specialization(regional, horizon, monkeypatch):
 
     monkeypatch.setattr(delay_adjoint, "delay_adjoint_scan", record)
     _assert_gradients_match(ref, reference, f, config)
-    assert calls == [("delayed",)]
+    # Full windows and their shorter tail may trace separately.
+    assert set(calls) == {("delayed",)}
 
 
 def test_two_objectives_share_one_pullback():

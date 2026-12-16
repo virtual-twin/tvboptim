@@ -260,19 +260,6 @@ def _native_output_sample(
     return jax.eval_shape(output)
 
 
-def _integrate(op, state, inputs, *, horizon=None):
-    """Ordinary differentiation of one integration interval."""
-    if horizon is None:
-        return jax.lax.scan(op, state, inputs)
-
-    def window(state, xs, _length):
-        return jax.lax.scan(op, jax.lax.stop_gradient(state), xs)
-
-    return _blocked_scan(
-        window, state, inputs, len(jax.tree.leaves(inputs)[0]), horizon
-    )
-
-
 def _run_chunks(
     op,
     state0,
@@ -281,7 +268,7 @@ def _run_chunks(
     window_size,
     block_size,
     *,
-    integrate=_integrate,
+    integrate=jax.lax.scan,
     noise_gen=None,
     transform=None,
     initial=None,
@@ -309,14 +296,16 @@ def _run_chunks(
     if n_steps == 0:
         final, outputs = chunk(carry, scan_inputs, 0)
     else:
-        checkpointed = jax.checkpoint(chunk, static_argnums=(2,))
+        # A plain gradient window has no checkpointing overhead.
+        if block_size is not None or transform is not None:
+            chunk = jax.checkpoint(chunk, static_argnums=(2,))
 
         def interval(carry, xs, length):
             if window_size is not None:
                 carry = jax.lax.stop_gradient(carry)
             if block_size is None:
-                return checkpointed(carry, xs, length)
-            return _blocked_scan(checkpointed, carry, xs, length, block_size)
+                return chunk(carry, xs, length)
+            return _blocked_scan(chunk, carry, xs, length, block_size)
 
         if window_size is None:
             final, outputs = interval(carry, scan_inputs, n_steps)
@@ -340,7 +329,7 @@ def _run_observed_scan(
     *,
     window_size=None,
     noise_gen=None,
-    integrate=_integrate,
+    integrate=jax.lax.scan,
 ):
     """Integrate and transform raw output inside each execution block."""
     if input_sample is not None:
@@ -510,23 +499,22 @@ def run_scan(
     fold=None,
     noise_gen=None,
     *,
-    integrate=_integrate,
+    integrate=jax.lax.scan,
 ):
     """Integrate directly or checkpoint blocks with optional streaming noise.
 
-    Without blocks the integration method handles truncation and the caller
-    folds the trajectory once. With blocks the outer loop owns the windows
-    and returns the accumulator alongside the final state for legacy reducers.
+    Window boundaries cut the whole carry, including monitor state.
+    Only blocked reducers fold here. The caller handles post-hoc reduction.
     """
     block_size = solver.block_size
     window = solver.grad_horizon
-    if block_size is None:
-        return integrate(op, state0, scan_inputs, horizon=window)
-    if window is not None:
+    if block_size is None and window is None:
+        return integrate(op, state0, scan_inputs)
+    if window is not None and block_size is not None:
         window = _snap_window(window, block_size)
 
     initial = transform = None
-    if fold is not None:
+    if fold is not None and block_size is not None:
         initial, update = fold
 
         def transform(acc, block):
@@ -544,7 +532,7 @@ def run_scan(
         transform=transform,
         initial=initial,
     )
-    return ((state, acc) if fold is not None else state), outputs
+    return ((state, acc) if transform is not None else state), outputs
 
 
 def _make_diffusion_matrix_fn(diffusion_fn, state_indices, n_states, n_nodes):
@@ -2333,7 +2321,7 @@ def prepare(
         else:
             scan_inputs = (time_steps, noise_samples_all)
 
-        def run(state, integrate=_integrate):
+        def run(state, integrate=jax.lax.scan):
             if prepared_observation is not None:
                 _final_state, res = _run_observed_scan(
                     op,
