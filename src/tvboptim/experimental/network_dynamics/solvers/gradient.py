@@ -161,8 +161,8 @@ class GradientChoice:
     accelerated: tuple[str, ...] = ()
 
 
-def _autodiff(op, state, inputs, config, data, finish):
-    return finish()
+def _autodiff(state, config, data, run):
+    return run(state)
 
 
 def _prepare_gradient(
@@ -171,7 +171,8 @@ def _prepare_gradient(
     """Choose an execution function once, leaving traced shapes to each call.
 
     Each method owns its mathematical target and any fallback policy. The
-    ordinary solve remains available via finish(), including blocked scans.
+    ordinary solve remains available via run(state). A method can supply
+    its own integration operation while reusing the native execution loop.
     """
     method = solver.gradient
     if isinstance(method, Autodiff):

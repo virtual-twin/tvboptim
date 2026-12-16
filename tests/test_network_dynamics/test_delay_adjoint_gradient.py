@@ -182,25 +182,25 @@ def _monitors():
 
 
 @pytest.mark.parametrize(
-    "monitor,graph_kind,horizon",
+    "monitor,graph_kind,horizon,block_size",
     [
-        ("subsampling", "sparse", None),
-        ("temporal_average", "dense", 10),
-        ("balloon_bold", "dense", None),
-        ("hrf_bold", "sparse", 10),
+        ("subsampling", "sparse", None, None),
+        ("temporal_average", "dense", 30, None),
+        ("balloon_bold", "dense", None, 20),  # shorter final block
+        ("hrf_bold", "sparse", 20, 10),  # streamed noise across windows
     ],
 )
-def test_observed_gradient_matches_autodiff(monitor, graph_kind, horizon):
-    """Monitors run on the adjoint's raw output; with a horizon their state is
-    cut per window as in Autodiff."""
+def test_observed_gradient_matches_autodiff(monitor, graph_kind, horizon, block_size):
+    """Check all live monitor and simulation parameters together."""
 
     def prepared(method):
-        network = _linear(_graph(graph_kind))
+        factory = _noisy if monitor == "hrf_bold" else _linear
+        network = factory(_graph(graph_kind))
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message=".*without block_size")
             return prepare(
                 network,
-                Heun(gradient=method),
+                Heun(gradient=method, block_size=block_size),
                 t0=0.0,
                 t1=3.0,
                 dt=DT,
@@ -242,6 +242,42 @@ def test_delayed_difference_matches_edge_formula(kind, interpolation, strategy):
     _assert_gradients_match(
         *prepared(_EdgeDifference, Autodiff()),
         *prepared(DelayedDifferenceCoupling, DelayAdjoint(on_unsupported="error")),
+    )
+
+
+@pytest.mark.parametrize("strategy", ["circular", "roll", "preallocated"])
+def test_block_history_crosses_boundaries(strategy):
+    """A loss in the second block reads signals older than the first block."""
+
+    def gradient(method):
+        net = _linear(_graph("dense"), interpolation="linear")
+        net.coupling["delayed"].buffer_strategy = strategy
+        model, config = prepare(net, Heun(gradient=method, block_size=5), t1=1.0, dt=DT)
+        initial = config.initial_state.coupling.delayed
+        if strategy == "circular":
+            initial.write_idx = jnp.int32(3)
+
+        def loss(history):
+            c = config.copy()
+            c.initial_state.coupling.delayed.history = history
+            return model(c).ys[5:].sum()
+
+        history = jax.random.normal(jax.random.key(2), initial.history.shape)
+        return jax.jit(jax.grad(loss))(history)
+
+    expected = gradient(Autodiff())
+    assert jnp.linalg.norm(expected) > 0
+    np.testing.assert_allclose(
+        gradient(DelayAdjoint(on_unsupported="error")), expected, rtol=1e-10, atol=1e-14
+    )
+
+
+def test_single_block_matches_unblocked_gradient():
+    network = _jr(_graph("dense"))
+    method = DelayAdjoint(on_unsupported="error")
+    _assert_gradients_match(
+        *_prepare_with(network, Autodiff()),
+        *_prepare_with(network, method, block_size=5),
     )
 
 
@@ -363,12 +399,6 @@ UNSUPPORTED = [
         lambda: _linear_network(_EdgeDifference(source="x", local="x")),
         {},
         "coupling 'delayed'",
-    ),
-    (
-        "block_size",
-        lambda: _linear_network(DelayedLinearCoupling(source="x")),
-        {"block_size": 4},
-        "block_size",
     ),
     (
         "heterogeneous",

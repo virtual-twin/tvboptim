@@ -2333,23 +2333,12 @@ def prepare(
         else:
             scan_inputs = (time_steps, noise_samples_all)
 
-        def finish(raw=None):
-            # A method returning a raw trajectory can reuse the same monitor
-            # windows and gradient cuts by passing each output through unchanged.
+        def run(state, integrate=_integrate):
             if prepared_observation is not None:
-                if raw is None:
-                    observed_op, observed_state0, observed_inputs = (
-                        op,
-                        state0,
-                        scan_inputs,
-                    )
-                else:
-                    observed_op = lambda state, out: (state, out)  # noqa: E731
-                    observed_state0, observed_inputs = jnp.zeros(()), raw
                 _final_state, res = _run_observed_scan(
-                    observed_op,
-                    observed_state0,
-                    observed_inputs,
+                    op,
+                    state,
+                    scan_inputs,
                     n_steps,
                     solver,
                     prepared_observation,
@@ -2357,18 +2346,21 @@ def prepare(
                     observation_sample,
                     type(observe).__name__,
                     window_size=observation_window,
-                    noise_gen=noise_gen if raw is None else None,
+                    noise_gen=noise_gen,
+                    integrate=integrate,
                 )
                 return _wrap_observation_result(res, t0, prepared_observation)
 
-            if raw is not None:
-                return wrap_native_result(
-                    raw, t0, t1, dt, variable_names=variable_names
-                )
-
             fold = _reduce_fold(reduce, variable_names, n_nodes, n_steps)
             final_carry, res = run_scan(
-                op, state0, scan_inputs, n_steps, solver, fold=fold, noise_gen=noise_gen
+                op,
+                state,
+                scan_inputs,
+                n_steps,
+                solver,
+                fold=fold,
+                noise_gen=noise_gen,
+                integrate=integrate,
             )
 
             # With a reducer, return the finalized aggregate rather than a
@@ -2386,7 +2378,7 @@ def prepare(
             # Wrap result for consistency
             return wrap_native_result(res, t0, t1, dt, variable_names=variable_names)
 
-        return execute(op, state0, scan_inputs, config, enriched, finish)
+        return execute(state0, config, enriched, run)
 
     _f.gradient = gradient_choice
     return _f, config

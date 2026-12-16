@@ -87,8 +87,6 @@ def prepare_delay_adjoint(solver, network, n_steps, reduce, heterogeneous_delays
                     f"coupling {name!r} ({type(coupling).__name__}) uses custom state"
                 )
         return fallback("no delayed coupling", silent=True)
-    if solver.block_size is not None:
-        return fallback("block_size is not supported yet")
     if reduce is not None:
         return fallback("reduce is not supported yet")
     for name, coupling in delayed.items():
@@ -96,16 +94,16 @@ def prepare_delay_adjoint(solver, network, n_steps, reduce, heterogeneous_delays
         if reason:
             return fallback(f"coupling {name!r}: {reason}")
 
-    def execute(op, state, inputs, config, data, finish):
+    def execute(state, config, data, run):
         if not n_steps:
-            return finish()
+            return run(state)
         reads = []
         for name, coupling in delayed.items():
             params = config.coupling[name]
             reason = _unsupported(coupling, config.graph, params)
             if reason:
                 fallback(f"coupling {name!r} with this call's parameters: {reason}")
-                return finish()
+                return run(state)
             reads.append(DelayedRead(name, coupling, data[name], params, config.graph))
         # Only the initial delay window is live. Reserve the write space
         # inside each scan so checkpoints never carry the full trajectory.
@@ -116,10 +114,23 @@ def prepare_delay_adjoint(solver, network, n_steps, reduce, heterogeneous_delays
                 state.coupling[read.name] = Bunch(
                     history=initial.history[:size], write_idx=initial.write_idx
                 )
-        raw = delay_adjoint_scan(
-            op, state, inputs, n_steps, reads, horizon=method.horizon
-        )
-        return finish(raw)
+
+        def integrate(op, state, inputs, *, horizon=None):
+            length = jax.tree.leaves(inputs)[0].shape[0]
+            return delay_adjoint_scan(
+                op,
+                state,
+                inputs,
+                length,
+                reads,
+                horizon=horizon,
+                # Even a single block must return a carry of the same shape.
+                # Observed solves also use the outer loop for window cuts.
+                carry_out=solver.block_size is not None
+                or (method.horizon is not None and horizon is None),
+            )
+
+        return run(state, integrate)
 
     return execute, GradientChoice(method, method, accelerated=tuple(delayed))
 
@@ -229,7 +240,7 @@ class DelayedRead(NamedTuple):
         to_edges, source_mask, weights = self._edge_layout()
         if self.data.get("stores_messages", False):
             messages = to_edges(s_row)
-        elif self.mode != "edge":
+        elif source_live is not None:
             transform = self.coupling._source_messages
             messages = to_edges(transform(s_row, self.params, source_live))
             # Under truncation a source can feed several windows. Only
@@ -238,7 +249,10 @@ class DelayedRead(NamedTuple):
             messages = jnp.where(live, messages, cut)
         else:
             x = _detach_unread(to_edges(s_row), live)
-            messages = self.coupling.pre(x, None, self._edge_params(valid))
+            if self.mode == "split":
+                messages = self.coupling.pre_source(x, self.params)
+            else:
+                messages = self.coupling.pre(x, None, self._edge_params(valid))
         if source_mask is not None:
             messages = messages * source_mask
         return messages * _detach_unread(weights, valid)[None]
@@ -338,7 +352,22 @@ def _read_masks(pattern, row, steps, horizon, interpolate):
     return read_step, (valid, live(row), source_live)
 
 
-def _initial_history(state, ring, acc, pullback, newest, horizon):
+def _history_boundary(initial, final_ct, steps, circular):
+    """Transpose the final history in chronological order.
+
+    The buffer contains the last D rows of [initial history, block writes].
+    Prefix the final cotangent with the discarded zeros, then split at D.
+    Only circular histories need rotation back from physical storage.
+    """
+    size = initial.history.shape[0]
+    if circular:
+        slots = (initial.write_idx + steps + jnp.arange(size)) % size
+        final_ct = final_ct[slots]
+    padded = jnp.pad(final_ct, ((steps, 0), (0, 0), (0, 0)))
+    return padded[:size], padded[size:]
+
+
+def _initial_history(state, ring, acc, pullback, newest, horizon, surviving):
     """Finish the reverse sweep in logical order, then undo the cursor shift."""
     history = state.history
     size = history.shape[0]
@@ -364,11 +393,15 @@ def _initial_history(state, ring, acc, pullback, newest, horizon):
             logical = jnp.concatenate([older, newest[None]]).at[1:].add(newer)
         else:
             (logical,) = grads
+        if surviving is not None:
+            logical = logical + surviving
         result.history = jnp.zeros_like(history).at[slots].set(logical)
     return result, acc
 
 
-def delay_adjoint_scan(op, state0, scan_inputs, n_steps, reads, horizon=None):
+def delay_adjoint_scan(
+    op, state0, scan_inputs, n_steps, reads, horizon=None, *, carry_out=False
+):
     """Run the solve scan with the delay-adjoint backward.
 
     Args:
@@ -377,6 +410,8 @@ def delay_adjoint_scan(op, state0, scan_inputs, n_steps, reads, horizon=None):
         scan_inputs: Per-step inputs (leading axis ``n_steps``).
         n_steps: Number of steps.
         reads: ``DelayedRead`` per eligible delayed coupling.
+        carry_out: Return a compact final state for the next chunk. The outer
+            loop handles horizon cuts when multiple chunks are used.
         horizon: Gradient horizon ``W`` (None: exact). Matches
             ``Autodiff(horizon=W)``, which cuts the whole carry at the start of
             every window ``t // W``: a read at step ``t`` passes gradient to row
@@ -386,8 +421,7 @@ def delay_adjoint_scan(op, state0, scan_inputs, n_steps, reads, horizon=None):
             of the carry, so every read still contributes to their gradient.
 
     Returns:
-        The stacked per-step outputs of ``jax.lax.scan(op, state0, scan_inputs)``
-        (the final loop state is not returned). Requires ``n_steps >= 1``.
+        Final state (None if unused) and stacked outputs. Requires n_steps >= 1.
     """
     names = tuple(read.name for read in reads)
     S = int(n_steps)
@@ -402,6 +436,15 @@ def delay_adjoint_scan(op, state0, scan_inputs, n_steps, reads, horizon=None):
         for name in preallocated:
             buffer = state.coupling[name]
             buffer.history = jnp.pad(buffer.history, ((0, S), (0, 0), (0, 0)))
+        return state
+
+    def compact(state):
+        if not carry_out:
+            return None
+        for name in preallocated:
+            buffer = state.coupling[name]
+            buffer.history = buffer.history[-T[name] :]
+            buffer.write_idx = jnp.int32(T[name])
         return state
 
     # ---- the step functions (they close over traced config values) ----
@@ -477,7 +520,8 @@ def delay_adjoint_scan(op, state0, scan_inputs, n_steps, reads, horizon=None):
             nxt, (out, _) = fwd_conv(fwd_c, state, inputs)
             return nxt, out
 
-        return jax.lax.scan(step, reserve(state0), scan_inputs)[1]
+        final, outs = jax.lax.scan(step, reserve(state0), scan_inputs)
+        return compact(final), outs
 
     def solve_fwd(state0, scan_inputs, fwd_c, rest_c, edge_c, trans_c, patterns):
         final, (outs, resid) = run_forward(reserve(state0), scan_inputs, fwd_c)
@@ -486,7 +530,7 @@ def delay_adjoint_scan(op, state0, scan_inputs, n_steps, reads, horizon=None):
         if horizon is None:
             for name in preallocated:
                 resid[2][name] = final.coupling[name].history[T[name] :]
-        return outs, (
+        return (compact(final), outs), (
             resid,
             final.dynamics,
             state0,
@@ -508,8 +552,20 @@ def delay_adjoint_scan(op, state0, scan_inputs, n_steps, reads, horizon=None):
             trans_c,
             patterns,
         ) = res
-        # Only the outputs are returned, so the final state has no cotangent.
-        lam = _zeros_like_tree(ex_state_nohist)
+        final_ct, ct_outs = ct_outs
+        lam = (
+            _strip(final_ct, names) if carry_out else _zeros_like_tree(ex_state_nohist)
+        )
+        surviving, emitted = {}, {}
+        if carry_out:
+            for name in names:
+                initial = state0.coupling[name]
+                surviving[name], emitted[name] = _history_boundary(
+                    initial,
+                    final_ct.coupling[name].history,
+                    S,
+                    circular="write_idx" in initial and name not in preallocated,
+                )
         MU = {
             name: jnp.zeros((T[name],) + ex_summed[name].shape, ex_summed[name].dtype)
             for name in names
@@ -532,6 +588,7 @@ def delay_adjoint_scan(op, state0, scan_inputs, n_steps, reads, horizon=None):
             return ct_rows, ct_params
 
         def transmit_vjp(name, dyn, row, ct_row):
+            row = row + (state0.coupling[name].get("next_row", 1) - 1)
             _, vjp = jax.vjp(
                 trans_conv[name], trans_c[name], dyn, row.astype(jnp.int32)
             )
@@ -580,6 +637,8 @@ def delay_adjoint_scan(op, state0, scan_inputs, n_steps, reads, horizon=None):
                     rows = (s_prev_t[name], *rows)
                 ct_rows, ct_consts = pullback(name, MU[name], row, rows)
                 ct_s = ct_rows[-1]
+                if carry_out:
+                    ct_s = ct_s + emitted[name][t]
                 if interp[name]:
                     ct_rows_t[name] = jnp.where(t == 0, 0.0, ct_rows[0])
                     row0_ct[name] = jnp.where(t == 0, ct_rows[0], row0_ct[name])
@@ -630,6 +689,7 @@ def delay_adjoint_scan(op, state0, scan_inputs, n_steps, reads, horizon=None):
                 partial(pullback, name),
                 row0_ct.get(name),
                 horizon,
+                surviving.get(name),
             )
 
         # Captures of the primal step are differentiated through the three
