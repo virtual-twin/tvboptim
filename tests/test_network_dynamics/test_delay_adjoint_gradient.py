@@ -247,12 +247,25 @@ def test_delayed_difference_matches_edge_formula(kind, interpolation, strategy):
     )
 
 
-@pytest.mark.parametrize("strategy", ["circular", "roll", "preallocated"])
-def test_block_history_crosses_boundaries(strategy):
+@pytest.mark.parametrize(
+    "strategy,interpolation",
+    [
+        ("circular", "linear"),
+        ("roll", "linear"),
+        ("preallocated", "linear"),
+        ("preallocated", None),
+    ],
+)
+def test_block_history_crosses_boundaries(strategy, interpolation):
     """A loss in the second block reads signals older than the first block."""
 
     def gradient(method):
-        net = _linear(_graph("dense"), interpolation="linear")
+        # Nearest preallocated reads keep raw history across block boundaries.
+        net = (
+            _jr(_graph("sparse"))
+            if interpolation is None
+            else _linear(_graph("dense"), interpolation=interpolation)
+        )
         net.coupling["delayed"].buffer_strategy = strategy
         model, config = prepare(net, Heun(gradient=method, block_size=5), t1=1.0, dt=DT)
         initial = config.initial_state.coupling.delayed
@@ -370,6 +383,16 @@ def _linear_network(coupling):
     return Network(Linear(gamma=-0.3), {"delayed": coupling}, _graph("dense"))
 
 
+def test_preallocated_cursor_must_match_prepared_history():
+    network = _linear_network(
+        DelayedLinearCoupling(source="x", buffer_strategy="preallocated")
+    )
+    model, config = _prepare_with(network, DelayAdjoint())
+    config.initial_state.coupling.delayed.write_idx -= 1
+    with pytest.raises(RuntimeError, match="preallocated write_idx"):
+        model(config)
+
+
 def _heterogeneous(coupling):
     return HeterogeneousNetwork(
         graph=_graph("dense"),
@@ -388,8 +411,19 @@ class _OverridingComputeCoupling(DelayedLinearCoupling):
         return base + 1.0
 
 
+class _CustomReduction(DelayedLinearCoupling):
+    def _reduce_history(self, *args, **kwargs):
+        return 2 * super()._reduce_history(*args, **kwargs)
+
+
 # (id, network factory, solver kwargs, reason fragment)
 UNSUPPORTED = [
+    (
+        "custom_reduction",
+        lambda: _linear_network(_CustomReduction(source="x")),
+        {},
+        "overrides standard history handling",
+    ),
     (
         "overridden_compute",
         lambda: _linear_network(_OverridingComputeCoupling(source="x")),
@@ -537,6 +571,19 @@ def _gain_loss(f, config):
         return jnp.mean(jnp.sin(f(c).ys) ** 2)
 
     return loss
+
+
+def test_float32_gain_gradient():
+    def gradient(method):
+        model, config = _prepared(_jr, _graph("dense"), 3.0, method)
+        return jax.grad(_gain_loss(model, config))(jnp.float32(0.4))
+
+    with jax.enable_x64(False):
+        reference = gradient(Autodiff())
+        actual = gradient(DelayAdjoint(on_unsupported="error"))
+    assert actual.dtype == jnp.float32
+    assert jnp.isfinite(actual) and reference != 0
+    np.testing.assert_allclose(actual, reference, rtol=1e-4)
 
 
 TRANSFORMS = {

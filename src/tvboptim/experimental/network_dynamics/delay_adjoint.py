@@ -61,14 +61,14 @@ def prepare_delay_adjoint(solver, network, n_steps, reduce, heterogeneous_delays
     """Resolve structural support, then check parameter shapes on each trace."""
     method = solver.gradient
 
-    def fallback(reason, *, silent=False):
+    def fallback(reason, *, silent=False, stacklevel=5):
         if not silent:
             if method.on_unsupported == "error":
                 raise ValueError(
                     f"DelayAdjoint cannot run: {reason}. Use gradient=Autodiff()."
                 )
             warnings.warn(
-                f"DelayAdjoint falls back to Autodiff: {reason}.", stacklevel=4
+                f"DelayAdjoint falls back to Autodiff: {reason}.", stacklevel=stacklevel
             )
         return _autodiff, GradientChoice(Autodiff(method.horizon), method, reason)
 
@@ -106,7 +106,10 @@ def prepare_delay_adjoint(solver, network, n_steps, reduce, heterogeneous_delays
             params = config.coupling[name]
             reason = _unsupported(coupling, config.graph, params)
             if reason:
-                fallback(f"coupling {name!r} with this call's parameters: {reason}")
+                fallback(
+                    f"coupling {name!r} with this call's parameters: {reason}",
+                    stacklevel=4,
+                )
                 return run(state)
             reads.append(DelayedRead(name, coupling, data[name], params, config.graph))
         # Only the initial delay window is live. Reserve the write space
@@ -116,7 +119,12 @@ def prepare_delay_adjoint(solver, network, n_steps, reduce, heterogeneous_delays
                 initial = state.coupling[read.name]
                 size = read.data.max_delay_steps + 1 + int(read.coupling._interpolating)
                 state.coupling[read.name] = Bunch(
-                    history=initial.history[:size], write_idx=initial.write_idx
+                    history=initial.history[:size],
+                    write_idx=eqx.error_if(
+                        initial.write_idx,
+                        initial.write_idx != size,
+                        "Keep the preallocated write_idx set by prepare().",
+                    ),
                 )
 
         def integrate(op, state, inputs):
@@ -146,6 +154,12 @@ def _detach_unread(tree, read):
         return jnp.where(read, v, stop(v))
 
     return jax.tree.map(mask, tree)
+
+
+class _StepResidual(NamedTuple):
+    state: Bunch
+    summed: Bunch
+    transmitted: Bunch
 
 
 class DelayedRead(NamedTuple):
@@ -200,6 +214,16 @@ class DelayedRead(NamedTuple):
             self.graph.weights,
         )
 
+    def row_messages(self, history, steps):
+        """Bind the interval's read masks once, outside the reverse scan."""
+        reads = None
+        if not self.data.get("stores_messages", False):
+            # _initial_history visits rows oldest first, regardless of the cursor.
+            reads = self.coupling._message_reads(
+                self.data, Bunch(history=history), self.params, self.graph, steps
+            )
+        return partial(self.messages, reads=reads)
+
     def _edge_params(self, valid):
         if not self.coupling.EDGE_PARAMS:
             return self.params
@@ -208,11 +232,19 @@ class DelayedRead(NamedTuple):
             params[name] = _detach_unread(params[name], valid)
         return params
 
-    def messages(self, rows, valid):
+    def messages(self, rows, valid, row, *, reads):
         """Reproduce the forward edge transform on a row or interpolated pair."""
         to_edges, source_mask, weights = self._edge_layout()
         if self.data.get("stores_messages", False):
             messages = to_edges(rows[0])
+        elif reads is not None:
+            # Logical row 0 is the newest initial sample. Writes start at 1.
+            initial, last = reads
+            slot = jnp.minimum(row, 0) + initial.shape[0] - 1
+            read = jnp.where(row <= 0, initial[slot], row <= last)
+            messages = to_edges(
+                self.coupling._source_messages(rows[0], self.params, read)
+            )
         else:
             x = _detach_unread(to_edges(rows[-1]), valid)
             if self.coupling._interpolating:
@@ -378,7 +410,7 @@ def delay_adjoint_scan(op, state0, scan_inputs, n_steps, reads):
                 read.data, old, signal
             )
             s_next[read.name] = signal
-        return nxt, (out, (_strip(state, names), summed, s_next))
+        return nxt, (out, _StepResidual(_strip(state, names), summed, s_next))
 
     # Interpolating couplings read a pair of rows per edge: their edge function
     # takes (s_hi, s_lo) = (row u - 1, row u) instead of one row.
@@ -396,7 +428,12 @@ def delay_adjoint_scan(op, state0, scan_inputs, n_steps, reads):
         name = read.name
         valid = jax.ShapeDtypeStruct(patterns[name][0].shape, jnp.bool_)
         rows = (ex_s[name],) * (2 if interp[name] else 1)
-        edge_conv[name], edge_c[name], _ = _convert(read.messages, rows, valid)
+        edge_conv[name], edge_c[name], _ = _convert(
+            read.row_messages(state0.coupling[name].history, S),
+            rows,
+            valid,
+            jnp.int32(0),
+        )
         trans_conv[name], trans_c[name], _ = _convert(
             read.transmit, state0.dynamics, jnp.int32(0)
         )
@@ -417,7 +454,7 @@ def delay_adjoint_scan(op, state0, scan_inputs, n_steps, reads):
         )
         # Reuse the preallocated writes as the transmitted signal tape.
         for name in preallocated:
-            resid[2][name] = final.coupling[name].history[T[name] :]
+            resid.transmitted[name] = final.coupling[name].history[T[name] :]
         return (compact(final), outs), (
             resid,
             final.dynamics,
@@ -467,7 +504,7 @@ def delay_adjoint_scan(op, state0, scan_inputs, n_steps, reads):
             g = jnp.where(valid[None], jnp.moveaxis(g, -1, 0), 0.0)
 
             def messages(constants, rows):
-                return edge_conv[name](constants, rows, valid)
+                return edge_conv[name](constants, rows, valid, row.astype(jnp.int32))
 
             _, vjp = jax.vjp(messages, edge_c[name], rows)
             ct_params, ct_rows = vjp(g)
@@ -496,7 +533,9 @@ def delay_adjoint_scan(op, state0, scan_inputs, n_steps, reads):
         # t = 0 that row is the initial history, its cotangent row0_ct.
         row0_ct0 = {name: jnp.zeros_like(newest0[name]) for name in newest0}
         s_prev = {
-            name: jnp.concatenate([newest0[name][None], resid[2][name][:-1]], axis=0)
+            name: jnp.concatenate(
+                [newest0[name][None], resid.transmitted[name][:-1]], axis=0
+            )
             for name in newest0
         }
 
@@ -545,7 +584,7 @@ def delay_adjoint_scan(op, state0, scan_inputs, n_steps, reads):
 
         # Dynamics after step t: the next step's stored state, the final state last.
         dyn_next = jnp.concatenate(
-            [resid[0].dynamics[1:], final_dynamics[None]], axis=0
+            [resid.state.dynamics[1:], final_dynamics[None]], axis=0
         )
         xs = (jnp.arange(S), resid, dyn_next, scan_inputs, ct_outs, s_prev)
         (lam0, MU, (acc_rest, acc_edge, acc_trans), row0_ct), ct_inputs = jax.lax.scan(
@@ -564,8 +603,8 @@ def delay_adjoint_scan(op, state0, scan_inputs, n_steps, reads):
                 surviving[name],
             )
 
-        # Captures of the primal step are differentiated through the three
-        # component pullbacks. Integer read patterns carry no gradient.
+        # fwd_step = delayed read + rest_step + transmit. Their pullbacks
+        # already account for every capture in fwd_c. Patterns are integer indices.
         return ct_state0, ct_inputs, None, acc_rest, acc_edge, acc_trans, None
 
     solve.defvjp(solve_fwd, solve_bwd)

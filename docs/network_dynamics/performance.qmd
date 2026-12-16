@@ -2,21 +2,103 @@
 title: "Performance guide"
 ---
 
-Start with the quantity you need from each simulation. A parameter sweep pays for the forward pass. A fit also pays for differentiation. A long recording can run out of memory simply storing the output, even when the delay history is small.
+If a fit runs out of memory, try one forward simulation with the same
+recording length and batch size. Whether that succeeds tells you where
+to start.
 
-| What do you need? | Where to start |
+| What are you seeing? | First thing to try |
 |---|---|
-| Forward simulations or a parameter sweep | Use the default solver gradient. Batch independent runs if they fit in memory. |
-| Reverse-mode gradients through long delays | Try `Heun(gradient=DelayAdjoint())` and check which couplings it accelerates. |
-| A low-rate signal from a long simulation | Combine `observe=` with `block_size` and either gradient method. Choose a block size aligned with the observation windows. |
-| Forward-mode derivatives such as `jax.jacfwd` | Keep `Autodiff()`. |
-| Independent gradients across devices | Use `jax.pmap(jax.value_and_grad(loss))` with one parameter set per device. Both gradient methods support this. |
+| [A long simulation runs out of memory, even without gradients](#recording-memory) | Record fewer signals and process observations in blocks. |
+| [The simulation fits in memory, but computing gradients fails](#gradient-memory) | Checkpoint the simulation with `block_size`. |
+| [Fitting gets much slower with delays or a smaller time step](#delay-cost) | Check whether `DelayAdjoint` can accelerate your couplings. |
+| [The GPU is slower than the CPU](#device-choice) | Compare one warmed-up run on each device, then try a batch. |
+| [A sweep or a set of fits takes too long](#batching) | Batch independent trials and measure runs per second. |
+| [The loss agrees, but the gradients differ](#checking-gradient-precision) | Match the noise and gradient horizon, then check in float64. |
+| [The first call is slow or timings look inconsistent](#timing) | Separate compilation from execution and wait for each result. |
 
-## Where does the memory go?
+## A long simulation runs out of memory {#recording-memory}
 
-**Delay history.** A delayed coupling reads a signal several steps after it was written. Ordinary reverse-mode differentiation can propagate a gradient for the entire history buffer at every step. The adjoint instead gathers the contributions from later reads for each transmitted signal. The potential savings grow with the number of steps in the history. Short delays may save too little to offset the extra work.
+Check the size of the recording first. Multiply the number of saved time
+steps by the number of regions, channels and bytes per value. For example,
+100,000 steps × 100 regions × 6 channels at four bytes per value takes
+about 229 MiB for the raw signal alone.
 
-In the [Jansen–Rit workflow](../workflows/JR.qmd), the network has already settled before fitting. To check the method for the one-second recording, use the same network and time step as the workflow.
+If you only need a low-rate signal such as BOLD, pass a monitor to
+`observe=` and set `block_size`. With `observe=` alone and the default
+gradient horizon, the solver can still stack the raw signals for the whole
+run before applying the monitor. [Blockwise observations](../advanced/streaming_reductions.qmd)
+let the monitor consume one block at a time. The returned samples still
+need to fit in memory.
+
+### I only need one BOLD sample every few seconds
+
+Start with one sampling interval per block. For a Jansen–Rit `network`
+with a 1 ms integration step and a 2 s sampling interval, that gives
+2,000 steps per block.
+
+```python
+from tvboptim.experimental.network_dynamics import prepare
+from tvboptim.experimental.network_dynamics.solvers import Heun
+from tvboptim.observations.tvb_monitors import BalloonWindkesselBold
+
+model, config = prepare(
+    network, Heun(block_size=2000), t1=120_000.0, dt=1.0,
+    observe=BalloonWindkesselBold(voi=0, period=2000.0),
+)
+bold = model(config).ys
+```
+
+The monitor and simulation carry state across blocks. A stimulus can still
+influence BOLD many blocks later. The same setup works with
+[`DelayAdjoint`](#delay-cost) on supported networks.
+
+If reducing the number of recorded channels saves little memory, check
+whether a [preallocated history](#history-layout) or a [large batch](#batching)
+is taking up space.
+
+## The simulation fits in memory, but its gradient does not {#gradient-memory}
+
+Set `block_size` on your solver and keep your current gradient method.
+[Checkpointing](../advanced/gradient_checkpointing.qmd) saves the state at
+block boundaries and recomputes each block during differentiation. This
+trades extra computation for memory while preserving gradients across
+boundaries.
+
+- If you already use blocks, try a shorter block. This reduces the amount
+  saved within a block. If memory use starts rising again, try longer blocks
+  to reduce the number of saved boundaries.
+- With a monitor, use whole multiples of its sampling interval. Compare
+  settings at the intended recording length.
+- If the network has long delays, [try the delay adjoint](#delay-cost).
+  If only a batch fails, [reduce the number of simultaneous runs](#batching).
+
+Keep the gradient `horizon` fixed while tuning memory. A finite horizon
+changes the derivative by cutting gradients at fixed window boundaries.
+The initial state and history then receive no gradient.
+
+On stochastic networks, changing `block_size` can change the noise
+realization even with the same key. Keep it fixed when comparing gradient
+methods.
+
+## Fitting gets slower with delays or a smaller time step {#delay-cost}
+
+Try `DelayAdjoint` for reverse-mode gradients through delayed couplings.
+For a forward simulation or a forward-mode derivative such as
+`jax.jacfwd`, keep the default `Autodiff()`.
+
+Halving `dt` doubles the step count for a fixed recording and roughly
+doubles the history length in steps for a fixed physical delay. Ordinary
+reverse-mode differentiation can propagate a gradient for the entire
+history buffer at every step. The adjoint gathers contributions from the
+later steps that read each signal. Even a small network on CPU can benefit
+when the history is long. For short delays, the extra work can outweigh
+the savings.
+
+### I selected the adjoint but see little speedup
+
+Check which couplings use it. For example, with the `network` and `dt`
+from the [Jansen–Rit workflow](../workflows/JR.qmd), inspect the prepared
+model for the one-second recording.
 
 ```python
 from tvboptim.experimental.network_dynamics import prepare
@@ -28,85 +110,109 @@ print(model.gradient)
 print(model.gradient.accelerated)  # ('delayed',)
 ```
 
-The strict setting makes an unsupported delayed coupling fail early. The default warns and falls back to ordinary autodiff. Instantaneous couplings can coexist with an accelerated delayed coupling. See [gradient methods](solvers.qmd#gradient-methods) for the full selection rules.
+The strict setting raises on unsupported delayed couplings. The default
+warns and falls back to ordinary autodiff. Instantaneous couplings can
+coexist with accelerated delayed couplings. Independent custom couplings
+retain their own state, which can still dominate memory. See the
+[gradient method selection rules](solvers.qmd#gradient-methods).
 
-**Recorded signals.** With `observe=`, you receive the monitor output. Without blocks or gradient windows, both methods stack the selected raw outputs for every step before applying the monitor. For example, 100,000 steps × 100 regions × 6 channels at four bytes per value represents about 229 MiB of raw data, even if a monitor returns only one mean per 100 steps. Actual allocations depend on compiler optimizations.
+Choose `dt` for numerical accuracy and stability. If you change it, rescale
+`block_size` and any finite `horizon` to preserve their physical durations.
+[Time both methods](#timing) at the step size you intend to use.
 
-If the raw recording dominates, use [blockwise observations](../advanced/streaming_reductions.qmd) with either gradient method. The monitor consumes one block at a time. The final output still takes space. [Checkpointing](../advanced/gradient_checkpointing.qmd) can also trade additional computation for lower memory use during differentiation.
+### Which history layout should I use? {#history-layout}
 
-**Gradient horizon.** A finite `horizon` changes the derivative. Gradients stop at fixed window boundaries, and the initial state and history receive no gradient. Keep the full horizon when comparing methods unless truncation is part of your scientific choice.
+Start with circular history. Rolling history shifts the buffer at each
+write. Preallocation can speed up forward runs on some devices, but the
+initial configuration reserves space for the full trajectory. Ordinary
+autodiff carries that buffer across checkpoints. The adjoint reuses the
+written rows in reverse and carries only the active delay window across
+blocks.
 
-## Measured example
+## The GPU is slower than the CPU {#device-choice}
 
-We fitted regional parameters `a` and `b` in a delayed Jansen–Rit network using a spectral correlation loss. Each run used Heun, a 1 ms step, a 2 s transient, a 1 s recording and full gradients. This benchmark uses a shorter transient than the tutorial.
+[Time a warmed-up call](#timing) on each device. If a single small,
+sparse network runs faster on CPU, it can be a good choice for local
+experiments. With little work per step, GPU launch overhead can dominate.
 
-| Device and graph | Batch | Autodiff (ms) | DelayAdjoint (ms) | Autodiff (MiB) | DelayAdjoint (MiB) |
-|---|---:|---:|---:|---:|---:|
-| CPU, 8 cores, dense DK84 | 1 | 115.39 | 77.32 | 73.68 | 12.29 |
-| NVIDIA A40, sparse dTOR370 | 1 | 87.06 | 59.12 | 464.25 | 37.11 |
-| NVIDIA A40, sparse dTOR370 | 8 | 143.59 | 108.68 | 831.18 | 226.20 |
+A longer recording adds sequential steps. More regions, more edges or
+[more independent trials](#batching) give the GPU more work to do at
+once. A large network can benefit even at batch size one.
 
-Times cover the loss and gradient for the entire batch in float32 with JAX 0.12.0.1. Each value is the median of five synchronized calls after warmup. Memory columns report compiler estimates of temporary storage. Peak device usage also depends on inputs, outputs and other live allocations.
+When scaling up, check how the graph grows. Doubling the region count
+doubles the edge count at fixed inputs per region and quadruples it at
+fixed density. Dense storage can make a sparse network pay for every
+possible pair.
 
-On the A40, eight independent adjoint fits together took 109 ms, compared with about 473 ms for eight successive calls. That throughput gain cost more temporary memory. For adjoint fits on one device, use `jax.vmap` over independent parameter sets.
+## A sweep or a set of fits takes too long {#batching}
 
-For forward sweeps, `ParallelExecution` uses `jax.pmap` internally. Forward calls need no gradient specialization. Vary `n_vmap` (batch size per device) separately from `n_pmap` (device count). Compare runs per second at a batch size you can sustain.
+Start with a shared graph and vary parameters, initial conditions or noise
+keys. If subjects have different sparse graphs, run subjects separately
+and batch trials within each subject.
 
-## Long BOLD recordings
+On one GPU, try `jax.vmap`. Double the batch size and divide the number of
+runs by the time for the whole batch. Once runs per second level off,
+choose the smaller batch to leave memory available. Repeat at the intended
+recording length.
 
-Suppose a Jansen–Rit simulation uses a 1 ms step and records BOLD every 2 s.
-A block of 2,000 steps then produces one sample. The following example
-uses the first recorded variable to drive the hemodynamic model.
+For forward sweeps, `ParallelExecution` uses `jax.pmap` internally. Vary
+`n_vmap` (batch size per device) separately from `n_pmap` (device count).
 
-```python
-from tvboptim.observations.tvb_monitors import BalloonWindkesselBold
+### My CPU has idle cores during a fit
 
-solver = Heun(gradient=DelayAdjoint(on_unsupported="error"), block_size=2000)
-model, config = prepare(
-    network, solver, t1=120_000.0, dt=1.0,
-    observe=BalloonWindkesselBold(voi=0, period=2000.0),
-)
-bold = model(config).ys
+If you have independent fits, distribute them across logical CPU devices.
+The [getting started tutorial](../basics/get_started.qmd) calls this the
+*pmap trick*. In a fresh process, expose the devices before JAX initializes.
+For example, with eight CPUs available, launch your script with
+
+```bash
+JAX_NUM_CPU_DEVICES=8 python fit.py
 ```
 
-The monitor and simulation both carry state between blocks. During
-differentiation, each checkpointed block is recomputed. A stimulus can
-still influence BOLD many blocks later. On a stochastic network, changing
-the block size changes the noise realization even with the same key.
+In `fit.py`, give each device one parameter set. Each leaf in
+`parameter_batch` has a leading dimension of eight. The scalar `loss`
+function evaluates a single fit.
 
-We measured a 120 s recording on a synthetic dense network of 84 regions
-with delays up to 75 ms and circular history. The loss was mean squared
-BOLD, differentiated with respect to regional `a`. All three runs used
-the full gradient horizon.
+```python
+import jax
 
-| NVIDIA A40, float32 | Loss and gradient (s) | Peak JAX allocator use (MiB) |
-|---|---:|---:|
-| Autodiff, 2,000-step blocks | 11.81 | 257 |
-| DelayAdjoint, 2,000-step blocks | 8.51 | 65 |
-| DelayAdjoint, unblocked | 8.86 | 770 |
+devices = jax.local_devices(backend="cpu")
+evaluate = jax.pmap(jax.value_and_grad(loss), devices=devices)
+losses, gradients = evaluate(parameter_batch)
+```
 
-The times are medians of three synchronized calls after warmup. We measured
-JAX allocator peaks in separate processes with GPU preallocation disabled.
-These include allocations beyond the compiler temporaries in the earlier table.
+Compare this with a single fit and with `jax.vmap` on the same host.
+If each simulation already uses several cores, fewer logical devices may
+give better throughput. If you already set the host device count via
+`XLA_FLAGS` in a tutorial, you can keep that setup.
 
-**Check precision on long runs.** Relative to blocked autodiff, the maximum
-absolute gradient difference divided by the maximum absolute reference
-gradient was about 0.042% for the blocked adjoint and 0.15% for the unblocked
-adjoint. In float64 both differences fell below 4 × 10⁻¹². Check the
-sensitivity of your own fit before choosing precision.
+## The loss agrees, but the gradients differ {#checking-gradient-precision}
 
-**Choosing a history layout.** Start with circular history. Rolling history
-shifts the buffer at every write. Preallocation can speed up forward runs
-on some devices. For preallocated histories, the adjoint reuses the written
-rows in reverse and carries only the active delay window across blocks.
-The initial configuration still includes the full padded buffer. With ordinary
-autodiff that full buffer also crosses checkpoints. In the BOLD example,
-the preallocated adjoint took 8.45 s with 2,000-step blocks and used 193 MiB
-at peak. Circular history used less memory at nearly the same speed.
+First check that both runs use the same graph, initial history, loss,
+gradient horizon and noise samples. For stochastic simulations, keep the
+key and block size fixed.
 
-## Measure your own fit
+`Autodiff` and `DelayAdjoint` target the same derivative for a given
+horizon. They accumulate contributions in different orders. Over long
+simulations, float32 rounding can lead to substantial gradient differences
+even when the losses agree.
 
-Use the same graph, initial history, noise samples, precision and loss for both methods. Check loss and gradient agreement before comparing speed. Prepare a separate scalar `loss(params)` for each model and time the compiled operation you will actually use.
+Repeat a representative loss and gradient calculation in float64. Enable
+64-bit mode before constructing the network and recreate any explicitly
+typed float32 inputs in float64. Compare each method with that reference,
+including the individual parameters that matter for the fit. Check
+absolute differences for gradients close to zero.
+
+## The first call is slow or timings look inconsistent {#timing}
+
+The first call can include JAX compilation. Changing input shapes can
+trigger another compilation. Time the first call separately if you often
+change shapes during exploration.
+
+For repeated fits, warm up once and wait for each result. JAX dispatches
+work asynchronously, so timing a call without waiting can miss device
+execution. This example measures the median time for a scalar loss and
+its gradient.
 
 ```python
 import statistics
@@ -125,4 +231,7 @@ def measure(loss, params, repeats=5):
     return result, statistics.median(timings)
 ```
 
-JAX dispatches work asynchronously. Waiting for the result includes device execution in the measurement. If you frequently change shapes during exploration, time the first call separately to see the cost of recompilation.
+To compare gradient methods, prepare a scalar `loss(params)` for each
+model. [Check agreement](#checking-gradient-precision) before comparing
+the timings. For a forward sweep, time the compiled simulation directly
+with the same warm-up and synchronization steps.

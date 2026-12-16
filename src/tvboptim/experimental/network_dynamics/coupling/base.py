@@ -996,7 +996,10 @@ class DelayedCoupling(PrePostCoupling):
     4. Apply post() transformation
     5. Update history buffer
 
-    Users typically only need to override pre() and/or post() methods.
+    Customize the message using the public pre/post transforms and their
+    declarations. Per-source history storage and the delay adjoint rely on
+    the standard read, reduction and write operations. Replacing these
+    operations or their private helpers opts out of both optimizations.
 
     Parameters
     ----------
@@ -1013,8 +1016,9 @@ class DelayedCoupling(PrePostCoupling):
           per-step cost scales with ``T``, and its gradient pays the same shift
           again. Can win for small dense networks with short buffers; it pays
           for every extra buffer row a ``max_delay_bound`` adds. Memory: O(T).
-        - "preallocated": Pre-allocates the full trajectory. Best forward-pass
-          performance but a larger gradient tape. Memory: O(T + simulation_steps).
+        - "preallocated": Reserves the full trajectory, which can speed up
+          forward simulations. Keep the initial ``write_idx`` set by ``prepare``.
+          Memory: O(T + simulation_steps).
     warn_on_delay_clamp : bool, default False
         Read indices are recomputed from ``graph.delays`` on every forward pass
         (in ``precompute()``) and clamped into the history buffer sized at
@@ -1462,13 +1466,36 @@ class DelayedCoupling(PrePostCoupling):
     @classmethod
     def _uses_standard_history(cls) -> bool:
         """Custom readers or writers may require raw states in the buffer."""
-        return (
-            cls.compute is DelayedCoupling.compute
-            and cls._compute_from_history is DelayedCoupling._compute_from_history
-            and cls.update_state is DelayedCoupling.update_state
-            and cls._update_history_from_signal
-            is DelayedCoupling._update_history_from_signal
+        return all(
+            getattr(cls, name) is getattr(DelayedCoupling, name)
+            for name in (
+                "compute",
+                "_compute_from_history",
+                "_reduce_history",
+                "_pre_mode",
+                "_edge_messages",
+                "_source_messages",
+                "_post_summed",
+                "_message_reads",
+                "_store_messages",
+                "update_state",
+                "_transmitted",
+                "_update_history_from_signal",
+            )
         )
+
+    def _message_reads(self, data, state, params, graph, n_steps):
+        """Mask raw rows for per-source evaluation, or return None for edge transforms."""
+        from ..graph.sparse import SparseGraph
+
+        sparse = isinstance(graph, SparseGraph)
+        if self._interpolating or self._pre_mode(params, sparse) == "edge":
+            return None
+        if sparse:
+            _, source, _ = _sparse_endpoints(data, graph)
+        else:
+            source = jnp.arange(graph.weights.shape[1])
+        return message_reads(state, data.delay_steps, source, n_steps)
 
     def _store_messages(
         self,
@@ -1488,28 +1515,23 @@ class DelayedCoupling(PrePostCoupling):
         would cut parameter gradients through stored messages and could send
         a zero cotangent through a singular derivative on a cross-window read.
         """
-        from ..graph.sparse import SparseGraph
-
-        sparse = isinstance(graph, SparseGraph)
         if (
             truncated
-            or self._interpolating
             or self.buffer_strategy == "preallocated"
             or not self._uses_standard_history()
-            or self._pre_mode(params, sparse) == "edge"
         ):
+            return coupling_data, coupling_state
+
+        reads = self._message_reads(
+            coupling_data, coupling_state, params, graph, n_steps
+        )
+        if reads is None:
             return coupling_data, coupling_state
 
         data = Bunch(coupling_data)
         data.stores_messages = True
         data.message_params = params
-        if sparse:
-            _, source, _ = _sparse_endpoints(data, graph)
-        else:
-            source = jnp.arange(graph.weights.shape[1])
-        read, data.last_read_row = message_reads(
-            coupling_state, data.delay_steps, source, n_steps
-        )
+        read, data.last_read_row = reads
         state = Bunch(coupling_state)
         state.history = jax.vmap(self._source_messages, in_axes=(0, None, 0))(
             coupling_state.history, params, read

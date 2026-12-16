@@ -380,8 +380,10 @@ print(model.gradient.accelerated)  # names of the specialized couplings
 A delay sends a signal to receivers at later steps. In reverse, the
 adjoint gathers the contributions from those steps into the gradient of
 the original signal. This can reduce memory and runtime by avoiding a
-full history gradient at every step. Both methods compute the same
-derivative up to floating-point rounding.
+full history gradient at every step. Both methods target the same
+derivative at a given horizon. On long runs, rounding differences can
+accumulate into substantial float32 gradient differences even when losses
+agree. [Check a representative fit in float64](performance.qmd#checking-gradient-precision).
 
 Both methods default to the full rollout. A finite `horizon` cuts gradients
 at fixed window starts, including the first step. The initial state and
@@ -405,10 +407,12 @@ The monitor consumes the raw outputs one block at a time. The adjoint passes
 gradients through the simulation and history at each block boundary, even
 when a delay spans several blocks. A finite `horizon` still cuts gradients
 at window boundaries. See the [performance guide](performance.qmd) for a
-BOLD example and memory measurements.
+BOLD example and memory tuning advice.
 
 The experimental adjoint supports standard delayed couplings with circular,
-rolling or preallocated history. The source transform may read edge parameters. A target-dependent
+rolling or preallocated history. For preallocated history, keep the initial
+`write_idx` set by `prepare`. It marks the first slot after the initial
+delay window. The source transform may read edge parameters. A target-dependent
 transform requires a separable `pre_source` and `pre_target`, as in Kuramoto.
 For example, `DelayedDifferenceCoupling` sums the delayed signals and the
 incoming weights separately. It then subtracts the current local state
@@ -426,8 +430,9 @@ causes the whole solve to fall back to `Autodiff` with the same horizon.
 
 By default, fallback emits a warning. Set `on_unsupported="error"` to
 require support. A model with only standard instantaneous couplings uses
-ordinary autodiff silently. The report in `model.gradient` describes the
-choice at preparation. Changing parameter shapes can trigger a new JAX
+ordinary autodiff silently. For native solvers, `model.gradient` reports the
+choice at preparation. Diffrax handles differentiation separately and
+does not expose this report. Changing parameter shapes can trigger a new JAX
 trace. If the new shapes invalidate the source/target split, that call
 warns and falls back or raises according to the same policy. The report
 stays unchanged.

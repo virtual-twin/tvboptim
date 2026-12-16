@@ -49,7 +49,7 @@ def write_history(strategy, data, state, signal):
 def message_reads(state, delays, source, n_steps):
     """Find which initial slots and subsequent writes need a gradient.
 
-    Only used for nearest reads on rolling and circular histories. The
+    Used for nearest reads, including compact preallocated windows. The
     histogram counts outgoing edges per source and integer delay. A dense
     gather reads every pair, including cells with zero weight.
     """

@@ -23,9 +23,10 @@ def _check_horizon(horizon):
 class GradientMethod:
     """Base class of the gradient methods.
 
-    Each method's docstring states what it computes: ``Autodiff`` and
-    ``DelayAdjoint`` give the gradient of the simulated loss itself (equal up
-    to rounding); other methods may estimate a different quantity.
+    Native solvers accept the built-in ``Autodiff`` and ``DelayAdjoint``
+    methods. Defining new gradient methods by subclassing is unsupported.
+    Both methods target the same derivative for a given horizon. Rounding
+    differences can accumulate over long simulations, especially in float32.
     """
 
 
@@ -146,7 +147,7 @@ class DelayAdjoint(GradientMethod):
 
 @dataclass(frozen=True)
 class GradientChoice:
-    """The gradient method a prepared model uses (``model.gradient``).
+    """The gradient method a prepared native model uses (``model.gradient``).
 
     Decided at ``prepare``. A call whose parameter shapes rule the method out
     falls back (or raises) as ``on_unsupported`` says, with a warning; this
