@@ -16,11 +16,27 @@ from tvboptim.experimental.network_dynamics.dynamics.tvb import (
     Kuramoto,
     ReducedWongWang,
 )
+from tvboptim.experimental.network_dynamics.dynamics.tvb.wong_wang import _transfer
 from tvboptim.experimental.network_dynamics.external_input.parametric import SineInput
 from tvboptim.experimental.network_dynamics.noise.gaussian import AdditiveNoise
 from tvboptim.experimental.network_dynamics.solve import prepare
 from tvboptim.experimental.network_dynamics.solvers import Euler, Heun
 from tvboptim.experimental.network_dynamics.solvers.diffrax import DiffraxSolver
+
+
+def test_wong_wang_transfer_float32():
+    # Near threshold the direct quotient can give a plausible rate but a bad gradient.
+    y = jnp.array([-100, -1, -1e-6, 0, 1e-6, 1, 100], dtype=jnp.float32)
+    d = jnp.float32(154)
+    rate, slope = jax.jit(jax.vmap(jax.value_and_grad(_transfer), in_axes=(0, None)))(
+        y / d, d
+    )
+    np.testing.assert_allclose(
+        rate * d, [0, 0.5819767, 0.9999995, 1, 1.0000005, 1.5819767, 100], atol=1e-6
+    )
+    np.testing.assert_allclose(
+        slope, [0, 0.3386969, 0.5, 0.5, 0.5, 0.6613031, 1], atol=1e-6
+    )
 
 
 class TestBareDynamics(unittest.TestCase):

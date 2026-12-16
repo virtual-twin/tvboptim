@@ -8,6 +8,21 @@ from ...core.bunch import Bunch
 from ..base import AbstractDynamics
 
 
+def _transfer(z, d):
+    """Wong–Wang rate z / (1 - exp(-d*z)), with slope 1/2 at zero."""
+    y = d * z
+    small = jnp.abs(y) < 0.1
+    # The quotient's derivative loses precision near zero even with expm1.
+    # Mask both inputs so the inactive branch stays finite in reverse mode.
+    t = jnp.where(small, y, 0.0)
+    series = 1 + t / 2 + t**2 * (1 / 12 - t**2 * (1 / 720 - t**2 / 30240))
+
+    # For negative y, multiply through by exp(y) to avoid overflow.
+    u = jnp.where(small, 1.0, jnp.abs(y))
+    regular = u * jnp.exp(jnp.minimum(y, 0.0)) / -jnp.expm1(-u)
+    return jnp.where(small, series, regular) / d
+
+
 class ReducedWongWang(AbstractDynamics):
     """Reduced Wong-Wang neural mass model with multi-coupling support.
 
@@ -112,7 +127,7 @@ class ReducedWongWang(AbstractDynamics):
 
         # Transfer function H(x)
         ax_minus_b = a * x - b
-        H = ax_minus_b / (1 - jnp.exp(-d * ax_minus_b))
+        H = _transfer(ax_minus_b, d)
 
         # Population dynamics
         dS_dt = -(S / tau_s) + (1 - S) * H * gamma
