@@ -395,11 +395,20 @@ windows with the adjoint, pass `gradient=DelayAdjoint(horizon=500)`.
 | `jvp`, `jacfwd`, `linearize` on the simulation | yes | no |
 | Recompute coupling per stage | yes | yes |
 | Linear interpolation and delay gradients | yes | yes |
-| Temporal observations | yes | yes, stacks raw outputs before applying the monitor |
-| `block_size`, legacy `reduce`, heterogeneous networks | yes | no |
+| Checkpointing with `block_size` and streamed noise | yes | yes |
+| Temporal observations, including blockwise BOLD | yes | yes |
+| Legacy `reduce`, heterogeneous networks with delayed routes | yes | no |
 
-The experimental adjoint supports standard delayed couplings with circular
-or rolling history. The source transform may read edge parameters. A target-dependent
+For long recordings, combine `Heun(gradient=DelayAdjoint(), block_size=2000)`
+with `observe=`. Choose a block size aligned with the monitor's sampling grid.
+The monitor consumes the raw outputs one block at a time. The adjoint passes
+gradients through the simulation and history at each block boundary, even
+when a delay spans several blocks. A finite `horizon` still cuts gradients
+at window boundaries. See the [performance guide](performance.qmd) for a
+BOLD example and memory measurements.
+
+The experimental adjoint supports standard delayed couplings with circular,
+rolling or preallocated history. The source transform may read edge parameters. A target-dependent
 transform requires a separable `pre_source` and `pre_target`, as in Kuramoto.
 For example, `DelayedDifferenceCoupling` sums the delayed signals and the
 incoming weights separately. It then subtracts the current local state

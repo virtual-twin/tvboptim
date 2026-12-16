@@ -8,7 +8,7 @@ Start with the quantity you need from each simulation. A parameter sweep pays fo
 |---|---|
 | Forward simulations or a parameter sweep | Use the default solver gradient. Batch independent runs if they fit in memory. |
 | Reverse-mode gradients through long delays | Try `Heun(gradient=DelayAdjoint())` and check which couplings it accelerates. |
-| A low-rate signal from a long simulation | Combine `observe=` with a native solver such as `Heun(block_size=1000)` and the default `Autodiff()`. Choose a block size aligned with the observation windows. |
+| A low-rate signal from a long simulation | Combine `observe=` with `block_size` and either gradient method. Choose a block size aligned with the observation windows. |
 | Forward-mode derivatives such as `jax.jacfwd` | Keep `Autodiff()`. |
 | Independent gradients across devices | Use `jax.pmap(jax.value_and_grad(loss))` with one parameter set per device. Both gradient methods support this. |
 
@@ -30,9 +30,9 @@ print(model.gradient.accelerated)  # ('delayed',)
 
 The strict setting makes an unsupported delayed coupling fail early. The default warns and falls back to ordinary autodiff. Instantaneous couplings can coexist with an accelerated delayed coupling. See [gradient methods](solvers.qmd#gradient-methods) for the full selection rules.
 
-**Recorded signals.** With `observe=`, you receive the monitor output. The adjoint first stacks the selected raw outputs for every integration step and then applies the temporal observation. For example, 100,000 steps × 100 regions × 6 channels at four bytes per value represents about 229 MiB of raw data, even if a monitor returns only one mean per 100 steps. Actual allocations depend on compiler optimizations.
+**Recorded signals.** With `observe=`, you receive the monitor output. Without blocks or gradient windows, both methods stack the selected raw outputs for every step before applying the monitor. For example, 100,000 steps × 100 regions × 6 channels at four bytes per value represents about 229 MiB of raw data, even if a monitor returns only one mean per 100 steps. Actual allocations depend on compiler optimizations.
 
-If the raw recording dominates, use [blockwise observations](../advanced/streaming_reductions.qmd) with ordinary autodiff. The monitor consumes one block at a time. The final output still takes space. [Checkpointing](../advanced/gradient_checkpointing.qmd) can also trade additional computation for lower memory use during differentiation.
+If the raw recording dominates, use [blockwise observations](../advanced/streaming_reductions.qmd) with either gradient method. The monitor consumes one block at a time. The final output still takes space. [Checkpointing](../advanced/gradient_checkpointing.qmd) can also trade additional computation for lower memory use during differentiation.
 
 **Gradient horizon.** A finite `horizon` changes the derivative. Gradients stop at fixed window boundaries, and the initial state and history receive no gradient. Keep the full horizon when comparing methods unless truncation is part of your scientific choice.
 
@@ -42,15 +42,67 @@ We fitted regional parameters `a` and `b` in a delayed Jansen–Rit network usin
 
 | Device and graph | Batch | Autodiff (ms) | DelayAdjoint (ms) | Autodiff (MiB) | DelayAdjoint (MiB) |
 |---|---:|---:|---:|---:|---:|
-| CPU, 8 cores, dense DK84 | 1 | 111.88 | 80.97 | 73.68 | 11.97 |
-| NVIDIA A40, sparse dTOR370 | 1 | 86.81 | 60.17 | 464.25 | 35.70 |
-| NVIDIA A40, sparse dTOR370 | 8 | 143.06 | 108.68 | 831.18 | 224.79 |
+| CPU, 8 cores, dense DK84 | 1 | 115.39 | 77.32 | 73.68 | 12.29 |
+| NVIDIA A40, sparse dTOR370 | 1 | 87.06 | 59.12 | 464.25 | 37.11 |
+| NVIDIA A40, sparse dTOR370 | 8 | 143.59 | 108.68 | 831.18 | 226.20 |
 
-Times cover the loss and gradient for the entire batch in float32 with JAX 0.12.0.1. Each value averages two medians of five synchronized calls after warmup. Memory columns report compiler estimates of temporary storage. Peak device usage also depends on inputs, outputs and other live allocations.
+Times cover the loss and gradient for the entire batch in float32 with JAX 0.12.0.1. Each value is the median of five synchronized calls after warmup. Memory columns report compiler estimates of temporary storage. Peak device usage also depends on inputs, outputs and other live allocations.
 
-On the A40, eight independent adjoint fits together took 109 ms, compared with about 481 ms for eight successive calls. That throughput gain cost more temporary memory. For adjoint fits on one device, use `jax.vmap` over independent parameter sets.
+On the A40, eight independent adjoint fits together took 109 ms, compared with about 473 ms for eight successive calls. That throughput gain cost more temporary memory. For adjoint fits on one device, use `jax.vmap` over independent parameter sets.
 
 For forward sweeps, `ParallelExecution` uses `jax.pmap` internally. Forward calls need no gradient specialization. Vary `n_vmap` (batch size per device) separately from `n_pmap` (device count). Compare runs per second at a batch size you can sustain.
+
+## Long BOLD recordings
+
+Suppose a Jansen–Rit simulation uses a 1 ms step and records BOLD every 2 s.
+A block of 2,000 steps then produces one sample. The following example
+uses the first recorded variable to drive the hemodynamic model.
+
+```python
+from tvboptim.observations.tvb_monitors import BalloonWindkesselBold
+
+solver = Heun(gradient=DelayAdjoint(on_unsupported="error"), block_size=2000)
+model, config = prepare(
+    network, solver, t1=120_000.0, dt=1.0,
+    observe=BalloonWindkesselBold(voi=0, period=2000.0),
+)
+bold = model(config).ys
+```
+
+The monitor and simulation both carry state between blocks. During
+differentiation, each checkpointed block is recomputed. A stimulus can
+still influence BOLD many blocks later. On a stochastic network, changing
+the block size changes the noise realization even with the same key.
+
+We measured a 120 s recording on a synthetic dense network of 84 regions
+with delays up to 75 ms and circular history. The loss was mean squared
+BOLD, differentiated with respect to regional `a`. All three runs used
+the full gradient horizon.
+
+| NVIDIA A40, float32 | Loss and gradient (s) | Peak JAX allocator use (MiB) |
+|---|---:|---:|
+| Autodiff, 2,000-step blocks | 11.81 | 257 |
+| DelayAdjoint, 2,000-step blocks | 8.51 | 65 |
+| DelayAdjoint, unblocked | 8.86 | 770 |
+
+The times are medians of three synchronized calls after warmup. We measured
+JAX allocator peaks in separate processes with GPU preallocation disabled.
+These include allocations beyond the compiler temporaries in the earlier table.
+
+**Check precision on long runs.** Relative to blocked autodiff, the maximum
+absolute gradient difference divided by the maximum absolute reference
+gradient was about 0.042% for the blocked adjoint and 0.15% for the unblocked
+adjoint. In float64 both differences fell below 4 × 10⁻¹². Check the
+sensitivity of your own fit before choosing precision.
+
+**Choosing a history layout.** Start with circular history. Rolling history
+shifts the buffer at every write. Preallocation can speed up forward runs
+on some devices. For preallocated histories, the adjoint reuses the written
+rows in reverse and carries only the active delay window across blocks.
+The initial configuration still includes the full padded buffer. With ordinary
+autodiff that full buffer also crosses checkpoints. In the BOLD example,
+the preallocated adjoint took 8.45 s with 2,000-step blocks and used 193 MiB
+at peak. Circular history used less memory at nearly the same speed.
 
 ## Measure your own fit
 

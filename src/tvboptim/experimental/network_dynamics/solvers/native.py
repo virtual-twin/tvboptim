@@ -172,11 +172,11 @@ class NativeSolver(AbstractSolver):
                 The memory model assumes a per-step carry whose size does
                 not grow with ``n_steps``. This holds for the ``roll`` and
                 ``circular`` delayed-coupling buffer strategies (history
-                buffer size = ``max_delay_steps + 1``), but **not** for
-                ``preallocated`` (history buffer grows linearly with
-                ``n_steps``). Blocking still works correctly with
-                ``preallocated``, but the practical memory win is much
-                smaller because the carry itself dominates.
+                buffer sized by the longest delay). With ``preallocated``,
+                ordinary autodiff carries a trajectory-sized buffer across
+                checkpoints. ``DelayAdjoint`` reserves the write space inside
+                each block and carries only the active delay window across
+                blocks. The initial configuration still has its padded shape.
             grad_horizon: Shorthand for ``gradient=Autodiff(horizon=...)``:
                 truncated backpropagation through time over windows of this
                 many steps. See ``Autodiff``.

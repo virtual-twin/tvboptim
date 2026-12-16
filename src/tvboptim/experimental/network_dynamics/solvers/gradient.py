@@ -90,10 +90,12 @@ class DelayAdjoint(GradientMethod):
     copy of the history buffer. Avoiding that work can reduce runtime and
     memory use without changing the forward simulation.
 
-    Applies to a ``Network`` whose delayed couplings use circular or rolling
-    history buffers and whose ``pre`` reads only the source, reads per-edge
-    parameters (``EDGE_PARAMS``) or declares a separable
-    ``pre_source``/``pre_target``. The backward evaluates ``pre`` also on
+    Standard delayed couplings support circular, rolling and preallocated
+    histories. The transform ``pre`` can use source signals and per-edge
+    parameters (``EDGE_PARAMS``). Target-dependent transforms require a
+    separable ``pre_source``/``pre_target`` pair.
+
+    The backward pass evaluates ``pre`` also on
     history values the simulation never reads, with the gradient of those
     values detached, so it matches ``Autodiff`` also where ``pre``'s
     derivative is infinite (``sqrt(0)``). Parameters are not detached: a
@@ -107,10 +109,12 @@ class DelayAdjoint(GradientMethod):
     history can still dominate memory. See ``model.gradient.accelerated``
     for the names of the specialized couplings.
 
-    Monitors passed with ``observe=`` consume the stacked raw outputs.
+    With ``block_size``, a monitor passed to ``observe=`` consumes one block
+    at a time. The backward pass recomputes each block and propagates
+    gradients through its initial history. Only ``horizon`` cuts gradients.
     With ``recompute_coupling_per_stage`` the delayed read runs once per
     step and the target factors and ``post`` run at each stage.
-    Using ``block_size`` or ``reduce`` triggers the unsupported-feature
+    Using legacy ``reduce`` triggers the unsupported-feature
     policy. Standard instantaneous networks use ``Autodiff`` silently.
 
     Use ``grad``, ``value_and_grad`` or ``jacrev`` for reverse mode.
