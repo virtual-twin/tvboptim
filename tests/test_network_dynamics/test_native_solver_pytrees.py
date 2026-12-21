@@ -96,9 +96,9 @@ def test_plain_array_expression_remains_bit_exact(solver_type):
         k2 = _array_dynamics(t + dt, predictor, param)
         expected = state + dt * 0.5 * (k1 + k2) + noise
     else:
-        k2 = _array_dynamics(t + 0.5 * dt, state + 0.5 * dt * k1, param)
+        k2 = _array_dynamics(t + 0.5 * dt, state + 0.5 * dt * k1 + noise, param)
         k3 = _array_dynamics(t + 0.5 * dt, state + 0.5 * dt * k2, param)
-        k4 = _array_dynamics(t + dt, state + dt * k3, param)
+        k4 = _array_dynamics(t + dt, state + dt * k3 + noise, param)
         expected = state + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4) + noise
 
     assert jnp.array_equal(actual, expected)
