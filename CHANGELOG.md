@@ -8,6 +8,8 @@ aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `dynamics.stable_math.x_over_one_minus_exp`, the Wong-Wang transfer function
+  with stable values and gradients, for use in custom models.
 - Delayed couplings can store `pre(s)` in their history instead of the source
   states, so `pre()` runs once per source and step instead of once per
   connection. This applies to eligible circular and rolling histories
