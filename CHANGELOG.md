@@ -8,6 +8,8 @@ aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `dynamics.stable_math.x_over_one_minus_exp`, the Wong-Wang transfer function
+  with stable values and gradients, for use in custom models.
 - Delayed couplings can store `pre(s)` in their history instead of the source
   states, so `pre()` runs once per source and step instead of once per
   connection. This applies to eligible circular and rolling histories
@@ -30,6 +32,9 @@ aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `SigmoidalJansenRit` and `DelayedSigmoidalJansenRit` use an overflow-safe
   sigmoid, so extreme inputs no longer produce NaN gradients.
+- Stabilized firing rates and gradients near threshold in `ReducedWongWang`
+  and `WongWangExcInh`, where float32 simulations could produce NaNs or
+  inaccurate gradients.
 - `RungeKutta4` now includes the noise increment in stages 2 and 4 as well
   as the final update. For smooth SDEs with constant additive noise and full
   drift evaluation at each stage, this improves weak order from one to two.

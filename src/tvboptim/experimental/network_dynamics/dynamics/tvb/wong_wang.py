@@ -6,6 +6,7 @@ import jax.numpy as jnp
 
 from ...core.bunch import Bunch
 from ..base import AbstractDynamics
+from ..stable_math import x_over_one_minus_exp
 
 
 class ReducedWongWang(AbstractDynamics):
@@ -112,7 +113,7 @@ class ReducedWongWang(AbstractDynamics):
 
         # Transfer function H(x)
         ax_minus_b = a * x - b
-        H = ax_minus_b / (1 - jnp.exp(-d * ax_minus_b))
+        H = x_over_one_minus_exp(ax_minus_b, d)
 
         # Population dynamics
         dS_dt = -(S / tau_s) + (1 - S) * H * gamma

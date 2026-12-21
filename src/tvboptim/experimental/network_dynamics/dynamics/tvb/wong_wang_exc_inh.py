@@ -16,6 +16,7 @@ import jax.numpy as jnp
 
 from ...core.bunch import Bunch
 from ..base import AbstractDynamics
+from ..stable_math import x_over_one_minus_exp
 
 
 class WongWangExcInh(AbstractDynamics):
@@ -155,7 +156,7 @@ class WongWangExcInh(AbstractDynamics):
 
         # Excitatory transfer function
         x_e_scaled = params.a_e * x_e - params.b_e
-        H_e = x_e_scaled / (1.0 - jnp.exp(-params.d_e * x_e_scaled))
+        H_e = x_over_one_minus_exp(x_e_scaled, params.d_e)
 
         # Excitatory dynamics
         dS_e_dt = -(S_e / params.tau_e) + (1.0 - S_e) * H_e * params.gamma_e
@@ -165,7 +166,7 @@ class WongWangExcInh(AbstractDynamics):
 
         # Inhibitory transfer function
         x_i_scaled = params.a_i * x_i - params.b_i
-        H_i = x_i_scaled / (1.0 - jnp.exp(-params.d_i * x_i_scaled))
+        H_i = x_over_one_minus_exp(x_i_scaled, params.d_i)
 
         # Inhibitory dynamics
         dS_i_dt = -(S_i / params.tau_i) + H_i * params.gamma_i
