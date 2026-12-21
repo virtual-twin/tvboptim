@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format is based
 on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- `RungeKutta4` now includes the noise increment in stages 2 and 4 as well
+  as the final update. For smooth SDEs with constant additive noise and full
+  drift evaluation at each stage, this improves weak order from one to two.
+  Freezing state-dependent coupling can still limit accuracy to first order.
+  Noisy RK4 results change. Deterministic RK4 results are unchanged.
+
 ## [0.5.1] - 2026-11-23
 
 ### Fixed
