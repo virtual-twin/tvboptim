@@ -98,7 +98,7 @@ solver = Euler()
 # Heun method (2nd order, predictor-corrector)
 solver = Heun()
 
-# Runge-Kutta 4th order (higher accuracy)
+# Runge-Kutta 4th order (most accurate for deterministic runs)
 solver = RungeKutta4()
 ```
 
@@ -211,6 +211,20 @@ result_sde = solve(network_sde, Heun(), t0=0.0, t1=100.0, dt=0.1)
 
 print(f"SDE result shape: {result_sde.ys.shape}")
 ```
+
+For smooth SDEs with constant additive noise, Heun and RK4 achieve weak order
+two for statistics such as means and variances when each stage evaluates the
+full drift. Euler achieves weak order one. In the example above, the solver
+freezes instantaneous coupling across stages by default. This can reduce
+the network's weak order to one. Use `Heun(recompute_coupling_per_stage=True)`
+or `RungeKutta4(recompute_coupling_per_stage=True)` to update instantaneous
+coupling at each stage.
+
+RK4 costs twice as much per step as Heun and its extra accuracy only shows
+in the deterministic part, so Heun is the usual choice for noisy simulations. With state-dependent
+noise, the diffusion is evaluated at the start of each step: native solvers
+integrate the Itô form of the equation, and for every native solver the noise
+part is only as accurate as Euler-Maruyama.
 
 ### Solver Wrappers
 

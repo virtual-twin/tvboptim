@@ -14,7 +14,21 @@ aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   blocks, streaming noise and blockwise observations including BOLD.
   Inspect `model.gradient` for
   the prepared method, accelerated couplings and fallback reason.
+- `DelayedDifferenceCoupling` declares `pre_source` and `pre_target`, so it
+  keeps the per-source path.
 
+### Changed
+
+- **Breaking** Native solver settings are read-only. To change the gradient
+  horizon, block size, stage evaluation or bounds, construct a new solver
+  and call `prepare` again. Existing prepared models keep their settings.
+
+## [0.5.2] - 2026-12-21
+
+### Added
+
+- `dynamics.stable_math.x_over_one_minus_exp`, the Wong-Wang transfer function
+  with stable values and gradients, for use in custom models.
 - Delayed couplings can store `pre(s)` in their history instead of the source
   states, so `pre()` runs once per source and step instead of once per
   connection. This applies to eligible circular and rolling histories
@@ -24,14 +38,10 @@ aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `PRE_PARAMS` lists the parameters `pre()` reads, so parameters used only in
   `post()` may have any shape.
 - Separable target-dependent `pre()`: a coupling can declare `pre_source` and
-  `pre_target` to keep the per-source path. `KuramotoCoupling`,
-  `DelayedKuramotoCoupling` and `DelayedDifferenceCoupling` declare it.
+  `pre_target` to keep the per-source path. `KuramotoCoupling` and
+  `DelayedKuramotoCoupling` declare it.
 
 ### Changed
-
-- **Breaking** Native solver settings are read-only. To change the gradient
-  horizon, block size, stage evaluation or bounds, construct a new solver
-  and call `prepare` again. Existing prepared models keep their settings.
 
 - Instantaneous couplings choose the per-source path from the shapes of the
   parameters `pre()` reads: a per-target `[N, 1]` parameter selects the
@@ -41,6 +51,21 @@ aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `SigmoidalJansenRit` and `DelayedSigmoidalJansenRit` use an overflow-safe
   sigmoid, so extreme inputs no longer produce NaN gradients.
+- Stabilized firing rates and gradients near threshold in `ReducedWongWang`
+  and `WongWangExcInh`, where float32 simulations could produce NaNs or
+  inaccurate gradients.
+- `RungeKutta4` now includes the noise increment in stages 2 and 4 as well
+  as the final update. For smooth SDEs with constant additive noise and full
+  drift evaluation at each stage, this improves weak order from one to two.
+  Freezing state-dependent coupling can still limit accuracy to first order.
+  Noisy RK4 results change. Deterministic RK4 results are unchanged.
+- `scipy` is now a declared dependency. `import tvboptim` failed on fresh
+  installs with jax 0.12.2, which no longer installs scipy.
+- Batched (`vmap`) simulations with delayed coupling run several times faster
+  on CPU with jax 0.11 to 0.12.0, where XLA ran the coupling reduction
+  single-threaded.
+- Compiling a simulation whose prepared config is captured in `jit` no longer
+  takes seconds on large delayed networks with jax 0.12.0 and older.
 
 ## [0.5.1] - 2026-11-23
 

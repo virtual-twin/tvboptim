@@ -4,6 +4,7 @@ Row zero is the newest initial sample. Step t reads row t - delay and
 writes row t + 1. Indexed buffers point to the next slot to write.
 """
 
+import jax
 import jax.numpy as jnp
 
 from ..core.bunch import Bunch
@@ -54,6 +55,10 @@ def message_reads(state, delays, source, n_steps):
     gather reads every pair, including cells with zero weight.
     """
     n_rows, _, n_sources = state.history.shape
+    # When the prepared config is a jit constant, XLA would evaluate this
+    # scatter at compile time, which takes seconds for large networks. The
+    # barrier keeps it a runtime op, still traced so swept delays stay valid.
+    delays = jax.lax.optimization_barrier(delays)
     counts = jnp.zeros((n_rows, n_sources), dtype=jnp.int32)
     counts = counts.at[delays, source].add(1)
 

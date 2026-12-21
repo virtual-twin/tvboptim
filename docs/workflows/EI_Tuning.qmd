@@ -94,7 +94,7 @@ from tvboptim.experimental.network_dynamics.noise import AdditiveNoise
 from tvboptim.data import load_structural_connectivity, load_functional_connectivity
 
 # BOLD monitoring
-from tvboptim.observations.tvb_monitors.bold import Bold
+from tvboptim.observations.tvb_monitors.bold import HRFBold
 
 # Observation functions
 from tvboptim.observations.observation import compute_fc, fc_corr, rmse
@@ -186,6 +186,7 @@ This model extends the standard Reduced Wong-Wang with explicit excitatory (E) a
 from typing import Tuple
 from tvboptim.experimental.network_dynamics.dynamics.base import AbstractDynamics
 from tvboptim.experimental.network_dynamics.core.bunch import Bunch
+from tvboptim.experimental.network_dynamics.dynamics.stable_math import x_over_one_minus_exp
 
 class ReducedWongWangEIB(AbstractDynamics):
     """Two-population Reduced Wong-Wang model with E-I balance support"""
@@ -253,7 +254,7 @@ class ReducedWongWangEIB(AbstractDynamics):
 
         # Excitatory transfer function
         x_e = params.a_e * x_e_pre - params.b_e
-        H_e = x_e / (1.0 - jnp.exp(-params.d_e * x_e))
+        H_e = x_over_one_minus_exp(x_e, params.d_e)
 
         # Excitatory dynamics
         dS_e_dt = -(S_e / params.tau_e) + (1.0 - S_e) * H_e * params.gamma_e
@@ -263,7 +264,7 @@ class ReducedWongWangEIB(AbstractDynamics):
 
         # Inhibitory transfer function
         x_i = params.a_i * x_i_pre - params.b_i
-        H_i = x_i / (1.0 - jnp.exp(-params.d_i * x_i))
+        H_i = x_over_one_minus_exp(x_i, params.d_i)
 
         # Inhibitory dynamics
         dS_i_dt = -(S_i / params.tau_i) + H_i * params.gamma_i
@@ -405,11 +406,14 @@ We configure BOLD monitoring to convert neural activity into hemodynamic signals
 #| echo: true
 # Create BOLD monitor - we'll monitor S_e (first state variable)
 # The BOLD period is 720ms (TR) as in the original script
-bold_monitor = Bold(
+bold_monitor = HRFBold(
     period=bold_TR,           # BOLD sampling period (TR = 720 ms)
     downsample_period=4.0,  # Intermediate downsampling matches dt
     voi=0,                  # Monitor first state variable (S_e)
-    history=result_init     # Use initial state as warm start for BOLD history
+    # Warm start from the transient's S_e trace. With downsample_period = dt
+    # it is already on the convolution grid, and as an array the tuning loops
+    # below can roll new activity into it.
+    history=result_init.data[:, 0:1, :],
 )
 
 print("BOLD monitor initialized")
@@ -1103,7 +1107,7 @@ solver_opt = BoundedSolver(Heun(), low=0.0, high=1.0)
 model_opt, state_opt = prepare(network, solver_opt, t1=t1_opt, dt=dt_opt)
 
 # Create BOLD monitor
-bold_monitor_opt = Bold(
+bold_monitor_opt = HRFBold(
     period=bold_TR,
     downsample_period=4.0,
     voi=0,

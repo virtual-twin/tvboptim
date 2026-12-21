@@ -82,12 +82,17 @@ def _sum_edge_messages(messages, graph, source_mask, endpoints):
     if endpoints is None:
         if source_mask is not None:
             messages = messages * source_mask[None, None, :]
-        return jnp.sum(messages * graph.weights[None, :, :], axis=-1)
-
-    target, source, n_target = endpoints
-    if source_mask is not None:
-        messages = messages * source_mask[source][None, :]
-    return _reduce_edges(messages, graph.weights.data, target, n_target)
+        summed = jnp.sum(messages * graph.weights[None, :, :], axis=-1)
+    else:
+        target, source, n_target = endpoints
+        if source_mask is not None:
+            messages = messages * source_mask[source][None, :]
+        summed = _reduce_edges(messages, graph.weights.data, target, n_target)
+    # Keep post() out of the reduction's fusion. On CPU with jax 0.11 to
+    # 0.12.0, XLA fuses elementwise ops into the batched reduction, which then
+    # runs single-threaded and up to 14x slower. No effect on GPU or on newer
+    # jax versions.
+    return jax.lax.optimization_barrier(summed)
 
 
 class AbstractCoupling(ABC):

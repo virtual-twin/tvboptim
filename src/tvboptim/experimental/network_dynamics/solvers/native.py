@@ -357,7 +357,17 @@ class RungeKutta4(NativeSolver):
     """Classical 4th order Runge-Kutta method (RK4).
 
     Four-stage explicit method with high accuracy for smooth ODEs.
-    For SDEs: Applies noise at the end of the RK4 step.
+
+    For SDEs the step's noise increment enters stages 2 and 4 and the final
+    update. For smooth SDEs with constant additive noise, this gives weak
+    order 2 when each stage evaluates the full drift. Freezing state-dependent
+    coupling can reduce weak order to 1. Adding the noise only after the step
+    would give first order: the noise-curvature term of the expansion,
+    sigma^2 f'' dt^2 / 4, requires stage weights b_i and per-stage noise
+    fractions e_i with sum b_i e_i = 1/2 and sum b_i e_i^2 = 1/2. Fractions
+    e = (0, 1, 0, 1) meet both; stage-time fractions (0, 1/2, 1/2, 1) do not.
+    State-dependent noise uses the diffusion at the step start (Ito), with
+    weak order 1 for every native solver.
 
     Note: Whether the coupling input is held constant across the four stages
     or recomputed per stage is decided outside ``step`` by the
@@ -385,7 +395,8 @@ class RungeKutta4(NativeSolver):
             state: Current state [n_states, n_nodes]
             dt: Time step
             params: Parameters
-            noise_sample: Pre-scaled noise increment (applied at end of step)
+            noise_sample: Pre-scaled noise increment (enters stages 2 and 4
+                and the final update)
 
         Returns:
             Tuple of (next_state, auxiliaries):
@@ -403,9 +414,9 @@ class RungeKutta4(NativeSolver):
             k1 = result1
             auxiliaries = jnp.array([])
 
-        # Second evaluation: k2 = f(t + dt/2, y_n + dt/2 * k1)
+        # Second evaluation: k2 = f(t + dt/2, y_n + dt/2 * k1 + noise)
         result2 = dynamics_fn(
-            t + 0.5 * dt, _tree_add_scaled(state, k1, 0.5 * dt), params
+            t + 0.5 * dt, _tree_add_scaled(state, k1, 0.5 * dt, noise_sample), params
         )
         k2 = result2[0] if isinstance(result2, tuple) else result2
 
@@ -415,8 +426,10 @@ class RungeKutta4(NativeSolver):
         )
         k3 = result3[0] if isinstance(result3, tuple) else result3
 
-        # Fourth evaluation: k4 = f(t + dt, y_n + dt * k3)
-        result4 = dynamics_fn(t + dt, _tree_add_scaled(state, k3, dt), params)
+        # Fourth evaluation: k4 = f(t + dt, y_n + dt * k3 + noise)
+        result4 = dynamics_fn(
+            t + dt, _tree_add_scaled(state, k3, dt, noise_sample), params
+        )
         k4 = result4[0] if isinstance(result4, tuple) else result4
 
         # RK4 combination: y_{n+1} = y_n + dt/6 * (k1 + 2*k2 + 2*k3 + k4) + noise
