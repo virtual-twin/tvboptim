@@ -46,6 +46,7 @@ class KuramotoCoupling(InstantaneousCoupling):
     N_OUTPUT_STATES = PER_SOURCE
     DEFAULT_PARAMS = Bunch(G=1.0)
     PRE_USES_LOCAL = True
+    PRE_PARAMS = ()
 
     def pre(
         self, incoming_states: jnp.ndarray, local_states: jnp.ndarray, params: Bunch
@@ -61,6 +62,22 @@ class KuramotoCoupling(InstantaneousCoupling):
             Phase-difference sine ``[n_output, *M]``.
         """
         return jnp.sin(incoming_states - local_states)
+
+    def pre_source(self, incoming_states: jnp.ndarray, params: Bunch) -> jnp.ndarray:
+        """Source factors of sin(theta_j - theta_i): ``[sin theta_j, cos theta_j]``."""
+        return jnp.concatenate(
+            [jnp.sin(incoming_states), jnp.cos(incoming_states)], axis=0
+        )
+
+    def pre_target(
+        self, summed_sources: jnp.ndarray, local_states: jnp.ndarray, params: Bunch
+    ) -> jnp.ndarray:
+        """``cos(theta_i) S - sin(theta_i) C`` with ``S, C`` the weighted sums."""
+        q = summed_sources.shape[0] // 2
+        return (
+            jnp.cos(local_states) * summed_sources[:q]
+            - jnp.sin(local_states) * summed_sources[q:]
+        )
 
     def post(
         self, summed_inputs: jnp.ndarray, local_states: jnp.ndarray, params: Bunch
@@ -127,6 +144,7 @@ class DelayedKuramotoCoupling(DelayedCoupling):
     N_OUTPUT_STATES = PER_SOURCE
     DEFAULT_PARAMS = Bunch(G=1.0)
     PRE_USES_LOCAL = True
+    PRE_PARAMS = ()
 
     def pre(
         self, delayed_states: jnp.ndarray, local_states: jnp.ndarray, params: Bunch
@@ -142,6 +160,22 @@ class DelayedKuramotoCoupling(DelayedCoupling):
             Delayed phase-difference sine ``[n_output, *M]``.
         """
         return jnp.sin(delayed_states - local_states)
+
+    def pre_source(self, delayed_states: jnp.ndarray, params: Bunch) -> jnp.ndarray:
+        """Source factors of sin(theta_j - theta_i): ``[sin theta_j, cos theta_j]``."""
+        return jnp.concatenate(
+            [jnp.sin(delayed_states), jnp.cos(delayed_states)], axis=0
+        )
+
+    def pre_target(
+        self, summed_sources: jnp.ndarray, local_states: jnp.ndarray, params: Bunch
+    ) -> jnp.ndarray:
+        """``cos(theta_i) S - sin(theta_i) C`` with ``S, C`` the weighted sums."""
+        q = summed_sources.shape[0] // 2
+        return (
+            jnp.cos(local_states) * summed_sources[:q]
+            - jnp.sin(local_states) * summed_sources[q:]
+        )
 
     def post(
         self, summed_inputs: jnp.ndarray, local_states: jnp.ndarray, params: Bunch

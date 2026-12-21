@@ -6,8 +6,30 @@ aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Delayed couplings can store `pre(s)` in their history instead of the source
+  states, so `pre()` runs once per source and step instead of once per
+  connection. This applies to eligible circular and rolling histories
+  with nearest reads and no gradient horizon. Unread source values are
+  detached before `pre()`. Custom transformations should have finite
+  parameter derivatives even on unused history values.
+  `PRE_PARAMS` lists the parameters `pre()` reads, so parameters used only in
+  `post()` may have any shape.
+- Separable target-dependent `pre()`: a coupling can declare `pre_source` and
+  `pre_target` to keep the per-source path. `KuramotoCoupling` and
+  `DelayedKuramotoCoupling` declare it.
+
+### Changed
+
+- Instantaneous couplings choose the per-source path from the shapes of the
+  parameters `pre()` reads: a per-target `[N, 1]` parameter selects the
+  per-connection path, as for delayed couplings.
+
 ### Fixed
 
+- `SigmoidalJansenRit` and `DelayedSigmoidalJansenRit` use an overflow-safe
+  sigmoid, so extreme inputs no longer produce NaN gradients.
 - `RungeKutta4` now includes the noise increment in stages 2 and 4 as well
   as the final update. For smooth SDEs with constant additive noise and full
   drift evaluation at each stage, this improves weak order from one to two.

@@ -1,5 +1,6 @@
 """TVB coupling implementations."""
 
+import jax
 import jax.numpy as jnp
 
 from ..core.bunch import Bunch
@@ -58,6 +59,7 @@ class SigmoidalJansenRit(InstantaneousCoupling):
         midpoint=6.0,
         r=0.56,
     )
+    PRE_PARAMS = ("cmax", "cmin", "midpoint", "r")
 
     def pre(
         self, incoming_states: jnp.ndarray, local_states: jnp.ndarray, params: Bunch
@@ -78,8 +80,9 @@ class SigmoidalJansenRit(InstantaneousCoupling):
         state_diff = incoming_states[0] - incoming_states[1]
 
         # Apply sigmoidal transformation
-        exp_term = jnp.exp(params.r * (params.midpoint - state_diff))
-        coupling_term = params.cmin + (params.cmax - params.cmin) / (1.0 + exp_term)
+        # 1 / (1 + exp(r (midpoint - x))), in the overflow-safe form.
+        sigmoid = jax.nn.sigmoid(params.r * (state_diff - params.midpoint))
+        coupling_term = params.cmin + (params.cmax - params.cmin) * sigmoid
 
         return jnp.expand_dims(coupling_term, axis=0)
 
@@ -152,6 +155,7 @@ class DelayedSigmoidalJansenRit(DelayedCoupling):
         midpoint=6.0,
         r=0.56,
     )
+    PRE_PARAMS = ("cmax", "cmin", "midpoint", "r")
 
     def pre(
         self, incoming_states: jnp.ndarray, local_states: jnp.ndarray, params: Bunch
@@ -172,8 +176,9 @@ class DelayedSigmoidalJansenRit(DelayedCoupling):
         state_diff = incoming_states[0] - incoming_states[1]
 
         # Apply sigmoidal transformation
-        exp_term = jnp.exp(params.r * (params.midpoint - state_diff))
-        coupling_term = params.cmin + (params.cmax - params.cmin) / (1.0 + exp_term)
+        # 1 / (1 + exp(r (midpoint - x))), in the overflow-safe form.
+        sigmoid = jax.nn.sigmoid(params.r * (state_diff - params.midpoint))
+        coupling_term = params.cmin + (params.cmax - params.cmin) * sigmoid
 
         return jnp.expand_dims(coupling_term, axis=0)
 
