@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tvboptim"
-version = "0.5.1"
+version = "0.5.2"
 description = "Optimization tools for The Virtual Brain"
 readme = "README.md"
 authors = [
@@ -33,6 +33,7 @@ dependencies = [
     "numpy",
     "pandas",
     "jax",
+    "scipy",  # jax.experimental.sparse needs it; jax >= 0.12.2 no longer pulls it in
     "equinox",
     "dill",
     "tqdm",
