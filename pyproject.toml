@@ -33,6 +33,7 @@ dependencies = [
     "numpy",
     "pandas",
     "jax",
+    "scipy",  # jax.experimental.sparse needs it; jax >= 0.12.2 no longer pulls it in
     "equinox",
     "dill",
     "tqdm",

@@ -40,6 +40,13 @@ aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   drift evaluation at each stage, this improves weak order from one to two.
   Freezing state-dependent coupling can still limit accuracy to first order.
   Noisy RK4 results change. Deterministic RK4 results are unchanged.
+- `scipy` is now a declared dependency. `import tvboptim` failed on fresh
+  installs with jax 0.12.2, which no longer installs scipy.
+- Batched (`vmap`) simulations with delayed coupling run several times faster
+  on CPU with jax 0.11 to 0.12.0, where XLA ran the coupling reduction
+  single-threaded.
+- Compiling a simulation whose prepared config is captured in `jit` no longer
+  takes seconds on large delayed networks with jax 0.12.0 and older.
 
 ## [0.5.1] - 2026-11-23
 
