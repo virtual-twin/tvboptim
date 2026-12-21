@@ -219,14 +219,61 @@ A custom coupling whose `pre()` combines states sets `N_OUTPUT_STATES` to the nu
 
 # Node and Edge Message Paths
 
-The framework selects the scalable transport representation from the coupling contract:
+A coupling author can describe the transformation without knowing how a gradient method works. For standard couplings, define `pre()` on incoming messages and `post()` on the weighted sum. The library handles graph layout and history. For a different state transition or transport operation, implement `AbstractCoupling` directly using `prepare()`, `precompute()`, `compute()` and `update_state()`. For example, `SubspaceCoupling` aggregates nodes into regions before applying its inner coupling.
 
-- Incoming-only instantaneous coupling without edge parameters transforms one value per source node. Dense graphs reduce with `messages @ weights.T`; sparse graphs gather source values at stored edges and reduce by target.
-- Delays, target-local operands (`PRE_USES_LOCAL = True`), or declared `EDGE_PARAMS` require an aligned message per connection. Sparse graphs execute these as `[channels, E]`, while dense graphs use `[channels, N_target, N_source]`.
+- An instantaneous source-only transformation can run once per source. Dense graphs reduce with `messages @ weights.T`. Sparse graphs gather the transformed values at stored edges and reduce by target.
+- Delays require a history lookup per connection. The lookup can retrieve either raw states or transformed messages.
+- Target-dependent transformations normally run per connection, with an exception for the separable case below. Declared `EDGE_PARAMS` always require aligned edge messages.
+
+Only the parameters read by `pre()` affect this choice. Declare them with `PRE_PARAMS` to exclude parameters used only by `post()`. When a subclass overrides `pre()` without its own declaration, the library conservatively checks all its parameters.
+
+| Parameter layout | Dense graph | Sparse graph |
+| --- | --- | --- |
+| Scalar | Can run per source | Can run per source |
+| Per-source vector `[N_source]` | Can run per source | A vector is interpreted per stored edge and must match `[E]` |
+| Per-target column `[N_target, 1]` | Runs per connection | Supply values aligned to stored edges instead |
+
+Eligible delayed couplings store `pre(s)` in circular or rolling histories when reads use nearest samples and no gradient horizon is set. This evaluates `pre()` once per source and step. With a gradient horizon the history keeps raw source states so that each window can differentiate `pre()` with respect to its parameters.
+
+Per-source evaluation can visit values that never reach a receiver, including old initial history and signals written near the end of a run. The library detaches those source values before evaluating `pre()`. It preserves scalar parameters and shared coefficient vectors exactly as supplied. Keep derivatives with respect to fitted parameters finite even on unused values. For example, `sqrt(s + p)` at `s = p = 0` can give a NaN gradient for `p` even if no edge reads that value.
+
+For example, the gain `G` below can vary by target without changing how the sigmoid is evaluated.
+
+```python
+import jax
+from tvboptim.experimental.network_dynamics import Bunch
+from tvboptim.experimental.network_dynamics.coupling import DelayedCoupling
+
+
+class MySigmoid(DelayedCoupling):
+    DEFAULT_PARAMS = Bunch(r=1.0, G=0.5)
+    PRE_PARAMS = ("r",)
+
+    def pre(self, incoming_states, local_states, params):
+        return jax.nn.sigmoid(params.r * incoming_states)
+
+    def post(self, summed_inputs, local_states, params):
+        return params.G * summed_inputs
+```
 
 The `pre()` body is identical in every case: it performs only elementwise math on operands the framework has already aligned. Do not add `[:, :, None]` or `[None, :, :]` reshapes. Incoming-only `pre()` receives `local=None`; `post()` continues to receive node-shaped local states.
 
 `LinearCoupling` now uses the optimized incoming-only path directly. `FastLinearCoupling` is a deprecated compatibility wrapper that maps its historical `local_states=...` spelling to `LinearCoupling(source=...)`; new code should use `LinearCoupling`.
+
+## Separable target-dependent `pre()`
+
+A `pre()` that reads the target state but separates as $\text{pre}(s_j, x_i) = \sum_k a_k(s_j)\, b_k(x_i)$ can keep the node path by declaring both sides, as `KuramotoCoupling` and `DelayedKuramotoCoupling` do:
+
+```python
+    def pre_source(self, incoming_states, params):  # a_k(s_j), once per source
+        return jnp.concatenate([jnp.sin(incoming_states), jnp.cos(incoming_states)])
+
+    def pre_target(self, summed_sources, local_states, params):  # sum_k b_k(x_i) S_k
+        S, C = jnp.split(summed_sources, 2)
+        return jnp.cos(local_states) * S - jnp.sin(local_states) * C
+```
+
+`pre()` stays the reference and is used where the split does not apply (non-scalar `PRE_PARAMS`, or a subclass that overrides `pre()` without restating both methods). The split subtracts weighted sums instead of per-connection terms, so it loses precision where they cancel: at Kuramoto synchrony it leaves rounding of order `eps * sum_j w_ij` instead of exact zero.
 
 ## Custom `pre()` migration and edge parameters
 
@@ -297,7 +344,7 @@ print("Adaptive coupling class defined!")
 
 ## Demonstrating Adaptive vs Fixed Coupling
 
-We'll use two coupled oscillators with different initial conditions. Fixed coupling forces rapid synchronization, while adaptive coupling allows them to maintain more independent oscillations.
+We'll start two coupled oscillators from different initial conditions and compare how quickly their trajectories approach each other.
 
 ```{python}
 from tvboptim.experimental.network_dynamics.dynamics.tvb import Generic2dOscillator
@@ -388,7 +435,7 @@ fig, axes = plt.subplots(2, 2, figsize=(8.1, 4.63))
 axes[0, 0].plot(result_fixed.ts, result_fixed.ys[:, 0, 0], 'b-', label='Node 0', linewidth=2)
 axes[0, 0].plot(result_fixed.ts, result_fixed.ys[:, 0, 1], 'r-', label='Node 1', linewidth=2, alpha=0.7)
 axes[0, 0].set_ylabel('V (fast variable)')
-axes[0, 0].set_title('Fixed Coupling (G=0.8): Rapid Synchronization')
+axes[0, 0].set_title(f"Fixed gain (G={fixed_coupling.params.G})")
 axes[0, 0].legend(loc='upper right')
 axes[0, 0].grid(True, alpha=0.3)
 # axes[0, 0].set_xlim(0, 100)
@@ -398,7 +445,7 @@ axes[1, 0].plot(result_adaptive.ts, result_adaptive.ys[:, 0, 0], 'b-', label='No
 axes[1, 0].plot(result_adaptive.ts, result_adaptive.ys[:, 0, 1], 'r-', label='Node 1', linewidth=2, alpha=0.7)
 axes[1, 0].set_xlabel('Time')
 axes[1, 0].set_ylabel('V (fast variable)')
-axes[1, 0].set_title('Adaptive Coupling (G=0.8, α=0.5): Maintained Independence')
+axes[1, 0].set_title(f"Adaptive gain (G={adaptive_coupling.params.G}, α={adaptive_coupling.params.alpha})")
 axes[1, 0].legend(loc='upper right')
 axes[1, 0].grid(True, alpha=0.3)
 # axes[1, 0].set_xlim(0, 100)
@@ -429,12 +476,9 @@ plt.tight_layout()
 plt.show()
 ```
 
-The key difference:
+With fixed gain, the two trajectories approach each other sooner. With adaptive gain, their peaks stay separated for longer. The difference narrows toward the end of the simulation.
 
-- **Fixed coupling**: Nodes quickly synchronize and oscillate in phase (overlapping trajectories)
-- **Adaptive coupling**: Nodes maintain more independent oscillations with persistent phase differences
-
-When oscillation amplitude increases, adaptive coupling reduces its strength, preventing complete synchronization. This demonstrates how `local_states` in `post()` enables state-dependent coupling mechanisms that can maintain network diversity despite strong structural connectivity.
+The adaptive coupling uses `local_states` in `post()` to scale the weighted input by $G(1-\alpha |V_i|)$. The gain falls as the magnitude of the local voltage grows and changes sign when $|V_i| > 1/\alpha$.
 
 # Delays
 
@@ -546,10 +590,10 @@ Coupling enables inter-region communication in brain networks:
 
 - **Lifecycle**: Three-phase pattern (`prepare` → `compute` → `update_state`) mirrors simulation flow
 - **TVB pattern**: Most couplings use `pre()` → weighted sum → `post()` pattern; typically only `post()` needs implementation
-- **Performance**: Incoming-only transforms use node messages; delays, target-local math, and edge parameters use aligned edge messages (O(E) on sparse graphs)
+- **Performance** — Source-only and separable transforms can run per source. Eligible delayed couplings store transformed messages. Edge-dependent transforms run per connection.
 - **Delays**: Computed from tract lengths and conduction speed; managed automatically via history buffers with increased computational cost
 - **Multiple couplings**: Named dictionary with automatic zero-filling for missing inputs
 - **Channels**: One output channel per source state for elementwise couplings, `SumLinearCoupling` to sum states, checked against `COUPLING_INPUTS`
-- **Custom couplings**: Subclass `InstantaneousCoupling` or `DelayedCoupling` and override `pre()`/`post()`
+- **Custom couplings** — Override `pre()` or `post()` on standard couplings. Use `AbstractCoupling` for custom state or transport.
 
 Coupling integrates with [Dynamics](dynamics.qmd) through named inputs and with [Graph](graph.qmd) through connectivity structure. Together they define collective network behavior.
