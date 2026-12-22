@@ -441,7 +441,7 @@ model, state = prepare(network, Heun(), t1 = t1_init, dt = dt)
 
 We let the network settle for 20 seconds with the default Heun solver. We then use the end of that run to initialize the one-second simulation used for the parameter sweep and fit.
 
-We choose `DelayAdjoint()` for the one-second model because fitting requires reverse-mode gradients through the delayed coupling. The parameter sweep reuses that model and only runs the forward simulation. During fitting, the adjoint gathers gradients from later steps that received each signal. This can reduce memory use without shortening the gradient horizon. We print the accelerated coupling names to check the selection. See the [performance guide](../network_dynamics/performance.qmd) for tuning advice and a timing example.
+We choose `DelayAdjoint()` for the one-second model because the fit needs reverse-mode gradients through the delayed coupling. The parameter sweep reuses the model for forward runs only. We print the accelerated coupling names to check the selection. See the [performance guide](../network_dynamics/performance.qmd#delay-cost).
 
 ```{python}
 #| echo: true

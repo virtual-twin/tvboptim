@@ -81,15 +81,15 @@ Start with `SequentialExecution` for debuggability and memory visibility. Move t
 `ParallelExecution` for larger sweeps. How to parallelise depends on the device.
 
 **CPU (the common case).** Parallelise across simulations with host devices, not
-with `n_vmap`. `vmap` on CPU runs the whole batch on one thread and is often no
-faster than a loop. Expose the cores as devices before JAX is first imported:
+with a large `n_vmap` on one device, which is usually the slowest option for
+delayed networks. Expose one device per physical core before JAX is first
+imported (`os.cpu_count()` counts hardware threads, often twice the cores):
 
 ```python
 import os
 
-os.environ.setdefault(
-    "XLA_FLAGS", f"--xla_force_host_platform_device_count={os.cpu_count()}"
-)
+n_cores = 8  # physical cores of this machine
+os.environ.setdefault("XLA_FLAGS", f"--xla_force_host_platform_device_count={n_cores}")
 
 import jax
 from tvboptim.execution import ParallelExecution
@@ -98,7 +98,7 @@ execution = ParallelExecution(loss, space, n_pmap=jax.device_count(), n_vmap=1)
 results = execution.run()
 ```
 
-Keep `n_vmap=1` on CPU; try a small value only for small networks, and measure.
+Start with `n_vmap=1` on CPU, then try a small value such as 4 or 8 and measure. For large networks (hundreds of regions), memory bandwidth can stop scaling before all cores are used; also try half as many devices.
 
 **GPU.** Use `n_pmap=jax.device_count()` (usually 1) and batch with `n_vmap`.
 Increase `n_vmap` while time per simulation still drops and memory permits;

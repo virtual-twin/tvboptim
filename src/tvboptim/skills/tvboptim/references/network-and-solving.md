@@ -127,7 +127,7 @@ Delay gradients need an interpolating history read. The default nearest-slot rea
 coupling = DelayedLinearCoupling(source="S", G=0.1, history_interpolation="linear")
 ```
 
-`history_interpolation="linear"` blends the two neighboring history slots so `d/d(delays)` and `d/d(speed)` carry signal, and it enables the solver's stage-time shift, which removes the delay bias introduced by freezing coupling across stages. Choose it deliberately: it changes the numerical result, not only the gradient.
+`history_interpolation="linear"` blends the two neighboring history slots so `d/d(delays)` and `d/d(speed)` carry signal, and it enables the solver's stage-time shift, which removes the delay bias introduced by freezing coupling across stages. Choose it deliberately: it changes the numerical result, not only the gradient, and costs a second history read per connection. It pays off for deterministic runs and delay gradients. For noisy forward runs the default is usually enough.
 
 `KuramotoCoupling` and `DelayedKuramotoCoupling` are available for phase models.
 
@@ -135,7 +135,11 @@ Use native `Euler`, `Heun`, or `RungeKutta4` for delays, auxiliaries, variables-
 
 Before choosing `DiffraxSolver`, inspect the current dispatch. The current experimental path rejects delayed coupling, prepared temporal observations, auxiliary recording, and variables-of-interest filtering in cases the native path supports. When exact output times matter, configure a `SaveAt(ts=...)` grid to avoid padded or irregular output.
 
-Native `Heun` and `RungeKutta4` freeze coupling across stages by default. Set `recompute_coupling_per_stage=True` when instantaneous coupling must retain the base method's full stage order; delayed coupling does not need repeated history gathers.
+Native `Heun` and `RungeKutta4` freeze coupling across stages by default. Set `recompute_coupling_per_stage=True` when instantaneous coupling must retain the base method's full stage order. Delayed coupling that reads only the history does not need it. Delayed coupling that also reads the local state (`DelayedDifferenceCoupling`, `DelayedKuramotoCoupling`) reaches second order only with this flag and `history_interpolation="linear"` together.
+
+Prefer `Heun` for noisy runs: `RungeKutta4` has the same order for statistics at twice the drift evaluations. Use the largest `dt` that resolves the fastest time constant, stays below the shortest relevant delay and leaves the reported statistic unchanged when halved, judged against its spread over several noise keys.
+
+With state-dependent noise, native solvers integrate the Itô form, while `diffrax.Heun` converges to the Stratonovich solution. Do not swap one for the other without the drift correction.
 
 ## Warm-start simulations
 
@@ -158,6 +162,8 @@ Treat these as separate controls:
 - `observe=monitor` computes and returns the requested scientific time series inside native-solver blocks, avoiding retention of the full-rate trajectory when the monitor emits fewer samples.
 - `Heun(grad_horizon=W)` applies truncated backpropagation through time. The forward trajectory is unchanged, but gradients no longer cross window boundaries.
 - `block_size` controls memory granularity; `grad_horizon` controls scientific credit-assignment horizon. Do not equate them.
+- `Heun(gradient=DelayAdjoint())` differentiates delayed couplings in reverse mode without passing a gradient for the whole history through every step. For fits of delayed networks it needs much less memory than the default `Autodiff()` and is usually faster, most clearly for single fits and on CPU. For large GPU batches of large dense networks `Autodiff()` can be faster if it fits in memory; time both. It supports `grad`, `jacrev`, `vmap`, `pmap`, `block_size`, `observe=` and the same `horizon` windows, but not `jvp`/`jacfwd` on the simulation. Unsupported couplings fall back to `Autodiff` with a warning (`on_unsupported="error"` raises); check `model.gradient.accelerated`.
+- For long BOLD fits, combine them: `Heun(gradient=DelayAdjoint(), block_size=K)` with `observe=monitor` and `K` equal to one monitor sampling interval in steps.
 
 With default streaming noise, changing `block_size` changes the realization even
 with the same key, including in forward-only blocked runs. For common-random-number
@@ -168,7 +174,7 @@ different block sizes is necessary, one identical injected full tensor via
 `config._internal.noise_samples` preserves noise, but costs full-tensor memory
 and relies on an experimental internal path.
 
-For delayed networks, keep the default `circular` history buffer (or `roll`) when bounding memory. The `preallocated` strategy grows with the simulation length and can dominate any checkpointing benefit.
+For delayed networks, keep the default `circular` history buffer. The `preallocated` strategy grows with the simulation length; with `Autodiff` and `block_size` it is saved at every block boundary and can outweigh the checkpointing benefit. The delay adjoint carries only the readable part of the history across blocks.
 
 The temporary `reduce=` API and its reducer factories are deprecated in 0.5.0
 and will be removed in 0.6.0. Use `observe=` followed by ordinary post-hoc

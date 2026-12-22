@@ -30,6 +30,8 @@ def _reduce_edges(messages, weights_e, target_e, n_target):
     each weighted message by its target node.
     """
     weighted_e = messages.T * weights_e[:, None]
+    # Do not pass indices_are_sorted=True, even for target-sorted edges: it
+    # selects a much slower scatter on GPU.
     return jax.ops.segment_sum(
         weighted_e,
         target_e,

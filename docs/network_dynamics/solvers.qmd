@@ -45,7 +45,7 @@ result = solve(
 
 ### Bare Dynamics (No Network)
 
-For single-region exploration or uncoupled simulations, you can pass a dynamics model directly — no need to set up a `Network`, `Graph`, or coupling:
+For single-region exploration or uncoupled simulations, you can pass a dynamics model directly. There is no need to set up a `Network`, `Graph`, or coupling:
 
 ```python
 from tvboptim.experimental.network_dynamics import solve
@@ -137,7 +137,7 @@ print(f"Time range: [{result.ts[0]:.1f}, {result.ts[-1]:.1f}] ms")
 
 ::: {.callout-note title="Time grid convention (Native solvers)"}
 Native solvers scan over `arange(t0, t1, dt)` and save the **post-step** state,
-so `result.ts = [t0 + dt, t0 + 2*dt, ..., t1]` — the half-open grid `(t0, t1]`
+so `result.ts = [t0 + dt, t0 + 2*dt, ..., t1]`. This is the half-open grid `(t0, t1]`
 with `(t1 - t0) / dt` samples. The initial state at `t0` is excluded, the
 endpoint `t1` is included. Pick `t0`, `t1`, and `dt` so that `(t1 - t0) / dt`
 is an integer, otherwise the grid won't land exactly on `t1`.
@@ -212,19 +212,36 @@ result_sde = solve(network_sde, Heun(), t0=0.0, t1=100.0, dt=0.1)
 print(f"SDE result shape: {result_sde.ys.shape}")
 ```
 
-For smooth SDEs with constant additive noise, Heun and RK4 achieve weak order
-two for statistics such as means and variances when each stage evaluates the
-full drift. Euler achieves weak order one. In the example above, the solver
-freezes instantaneous coupling across stages by default. This can reduce
-the network's weak order to one. Use `Heun(recompute_coupling_per_stage=True)`
-or `RungeKutta4(recompute_coupling_per_stage=True)` to update instantaneous
-coupling at each stage.
+With state-dependent noise, native solvers integrate the Itô form of the
+equation. See [state-dependent noise](noise.qmd#ito).
 
-RK4 costs twice as much per step as Heun and its extra accuracy only shows
-in the deterministic part, so Heun is the usual choice for noisy simulations. With state-dependent
-noise, the diffusion is evaluated at the start of each step: native solvers
-integrate the Itô form of the equation, and for every native solver the noise
-part is only as accurate as Euler-Maruyama.
+### Accuracy and step size {#accuracy}
+
+A method of order $p$ reduces its error by $2^p$ when you halve `dt`. For noisy
+runs, the table gives the order for statistics such as means and variances (the
+weak order) with additive noise.
+
+| Method | Drift evaluations per step | Order, deterministic | Order of statistics, additive noise |
+|---|---|---|---|
+| `Euler()` | 1 | 1 | 1 |
+| `Heun()` | 2 | 2 | 2 |
+| `RungeKutta4()` | 4 | 4 | 2 |
+
+Heun is the usual choice. RK4 pays off in smooth deterministic runs. With noise it
+reaches the same order as Heun at twice the drift evaluations.
+
+On a network, the coupling can lower these orders:
+
+| Coupling | Highest order | Reached with |
+|---|---|---|
+| Instantaneous | That of the method | `recompute_coupling_per_stage=True` on the solver. The default is first order. |
+| Delayed, reads only the history (`DelayedLinearCoupling`) | 2 | `history_interpolation="linear"` on the coupling. The default is first order. |
+| Delayed, also reads the local state (`DelayedDifferenceCoupling`, `DelayedKuramotoCoupling`) | 2 | Both settings together. |
+
+The defaults are the fast options. A first-order error can still be small at the
+step you use. With noise it is often smaller than the sampling error of a finite
+recording. [Choosing a step size](performance.qmd#step-size) shows how to check, and
+[Coupling freezing](../advanced/coupling_freezing.qmd) explains the mechanism.
 
 ### Solver Wrappers
 
@@ -266,13 +283,13 @@ solver = Heun()
 solver = Heun(recompute_coupling_per_stage=True)
 ```
 
-For **delayed** coupling the two settings are bit-identical, because the delay
-history is a step-level buffer that does not depend on the stage state, so the
-default is a free speedup. For **instantaneous** coupling they differ: freezing
-treats the coupling to first order, while per-stage keeps the base method's full
-order. The default is accurate in the usual regime of many desynchronized inputs,
-and under noise the stochastic order caps accuracy anyway; reach for per-stage
-only when instantaneous coupling is fast and strongly synchronizing.
+For **delayed** coupling that reads only the history, such as
+`DelayedLinearCoupling`, both settings give identical results, so the default is a
+free speedup. For **instantaneous** coupling, and for delayed coupling that also
+reads the local state, they differ. Freezing treats that part to first order,
+while per-stage keeps a higher order (see [the table above](#accuracy)). The
+default is accurate in the usual regime of many desynchronized inputs. Use
+per-stage when the coupling is fast and strongly synchronizing.
 
 Euler is single-stage and unaffected, and external inputs are always evaluated
 per stage regardless of this flag.
@@ -283,36 +300,34 @@ This is the same default TVB uses, made explicit. See
 full performance and accuracy analysis.
 :::
 
-### Long Simulations: Memory, Gradient Horizon, Online Statistics
+### Long simulations: memory, gradient horizon and observations
 
-Long simulations stress differentiation in two ways: the backward pass can run
-out of memory, and the gradient itself can explode over a long horizon. Native
-solvers expose three back-compatible knobs (all off by default) for this.
+Long simulations stress differentiation in two ways: the gradient can run out
+of memory, and it can grow without bound over a long horizon. Native solvers
+have three settings for this, all off by default. For an overview of all
+performance settings, see the [performance guide](performance.qmd).
 
-**`block_size` — gradient checkpointing (and the streaming block unit).**
-`jax.lax.scan` saves every step's carry for the backward pass, and for delayed
-couplings that carry includes the history buffer, so backward memory grows with
-`n_steps`. `block_size=K` splits the scan into `jax.checkpoint`-wrapped blocks of
-`K` steps, trading one extra forward recompute for `O(n_steps/K + K)` backward
-memory (minimum near `K ≈ sqrt(n_steps)`):
+**`block_size`: checkpointing.** Reverse-mode differentiation keeps
+intermediate values of every step, so gradient memory grows with the recording
+length. `block_size=K` keeps the state only every `K` steps and recomputes one
+block at a time during differentiation. This costs about one extra forward
+pass and does not change the gradient.
 
 ```python
 from tvboptim.experimental.network_dynamics.solvers import Heun
 
-solver = Heun()                # default: single scan, full backward memory
-solver = Heun(block_size=200)  # checkpoint blocks of 200 steps
+solver = Heun()                # default: no checkpointing
+solver = Heun(block_size=200)  # keep the state every 200 steps
 ```
 
-`block_size` is the one block unit for the streaming features below (it was
-formerly named `checkpoint_every`). On a **stochastic** network it also switches
-the noise to per-block generation, which reseeds the realization relative to the
-monolithic single draw; this is intended and lets long SDE runs avoid holding the
-full `O(n_steps)` noise tensor. Changing `block_size` also changes the noise
-realization, even with the same key, including in forward-only blocked runs. See
-[Gradient Checkpointing](../advanced/gradient_checkpointing.qmd) for the memory
-model and the `K` sweep.
+`block_size` is also the block unit for observations and noise. On a
+stochastic network, noise is drawn per block, which avoids holding the noise
+for the whole run. Changing `block_size` therefore changes the noise
+realization, even with the same key and in forward runs. See
+[Gradient checkpointing](../advanced/gradient_checkpointing.qmd) for how to
+choose a block size.
 
-**`grad_horizon` — truncated backpropagation (gradient horizon).** Sever the carry
+**`grad_horizon`: truncated backpropagation.** Sever the carry
 gradient every `W` steps so the backward sensitivity stops amplifying past one
 window. The forward is bit-identical (it is a stability knob, not a speed knob);
 only the backward changes. When combined with `block_size` it is snapped to a
@@ -329,12 +344,12 @@ being compared; incompatible horizons are rounded to a block multiple with a
 warning. The forward-invariance claim assumes the noise realization is fixed.
 If block sizes must differ, an identical injected noise tensor can preserve the
 realization, at the cost of storing the full tensor; see the fixed-noise example
-in [Gradient Checkpointing](../advanced/gradient_checkpointing.qmd). That injection
+in [Gradient checkpointing](../advanced/gradient_checkpointing.qmd). That injection
 uses the experimental `config._internal.noise_samples` path.
 
 See [Truncated Backpropagation](../workflows/TBPTT.qmd).
 
-**`observe` — scientific output (per-call, not a solver attribute).** Pass a
+**`observe`: monitor output.** This is a per-call argument, not a solver setting. Pass a
 supported temporal monitor to `solve` or `prepare` to compute its signal inside
 the integration blocks. Only that signal is returned, so a low-rate observation
 does not require retaining the full neural trajectory:
@@ -392,12 +407,12 @@ print(model.gradient.accelerated)  # names of the specialized couplings
 ```
 
 A delay sends a signal to receivers at later steps. In reverse, the
-adjoint gathers the contributions from those steps into the gradient of
-the original signal. This can reduce memory and runtime by avoiding a
-full history gradient at every step. Both methods target the same
-derivative at a given horizon. On long runs, rounding differences can
-accumulate into substantial float32 gradient differences even when losses
-agree. [Check a representative fit in float64](performance.qmd#checking-gradient-precision).
+adjoint collects the contributions from those steps into the gradient of the
+original signal. This avoids passing a gradient for the whole delay history
+through every step, which saves memory and usually time. Both methods target
+the same derivative at a given horizon. On long float32 runs, both can drift
+from the exact gradient even when the losses agree. [Check a representative
+fit in float64](#checking-gradient-precision).
 
 Both methods default to the full rollout. A finite `horizon` cuts gradients
 at fixed window starts, including the first step. The initial state and
@@ -415,41 +430,45 @@ windows with the adjoint, pass `gradient=DelayAdjoint(horizon=500)`.
 | Temporal observations, including blockwise BOLD | yes | yes |
 | Legacy `reduce`, heterogeneous networks with delayed routes | yes | no |
 
-For long recordings, combine `Heun(gradient=DelayAdjoint(), block_size=2000)`
-with `observe=`. Choose a block size aligned with the monitor's sampling grid.
-The monitor consumes the raw outputs one block at a time. The adjoint passes
-gradients through the simulation and history at each block boundary, even
-when a delay spans several blocks. A finite `horizon` still cuts gradients
-at window boundaries. See the [performance guide](performance.qmd) for a
-BOLD example and memory tuning advice.
+For long recordings, combine the adjoint with checkpointing and a monitor,
+for example `Heun(gradient=DelayAdjoint(), block_size=2000)` with `observe=`.
+Use one sampling interval per block.
 
-The experimental adjoint supports standard delayed couplings with circular,
-rolling or preallocated history. For preallocated history, keep the initial
-`write_idx` set by `prepare`. It marks the first slot after the initial
-delay window. The source transform may read edge parameters. A target-dependent
-transform requires a separable `pre_source` and `pre_target`, as in Kuramoto.
-For example, `DelayedDifferenceCoupling` sums the delayed signals and the
-incoming weights separately. It then subtracts the current local state
-times the incoming weight sum. This keeps the local term instantaneous
-even when every connection has a delay.
-The [coupling guide](coupling.qmd) describes the declarations and the
-finite-derivative requirement on unread inputs.
+The adjoint handles standard delayed couplings with any history layout.
+Instantaneous and custom couplings can run alongside it. If a delayed
+coupling is not supported, the whole solve falls back to `Autodiff` with a
+warning, or raises with `on_unsupported="error"`. `model.gradient` reports the
+choice made at preparation. Diffrax solvers handle differentiation themselves
+and do not report a choice. See
+[Delay history and gradients](../advanced/buffer_strategies.qmd#what-the-adjoint-supports)
+for the support rules and how the adjoint works.
 
-Instantaneous couplings and independent custom couplings such as
-`SubspaceCoupling` can run alongside supported delayed couplings. Ordinary
-autodiff handles their updates and retains their state. A large regional
-history can therefore still dominate memory. An unsupported delayed
-coupling, including a subclass that replaces the standard history operations,
-causes the whole solve to fall back to `Autodiff` with the same horizon.
+#### Checking a gradient method {#checking-gradient-precision}
 
-By default, fallback emits a warning. Set `on_unsupported="error"` to
-require support. A model with only standard instantaneous couplings uses
-ordinary autodiff silently. For native solvers, `model.gradient` reports the
-choice at preparation. Diffrax handles differentiation separately and
-does not expose this report. Changing parameter shapes can trigger a new JAX
-trace. If the new shapes invalidate the source/target split, that call
-warns and falls back or raises according to the same policy. The report
-stays unchanged.
+When two gradient methods or settings disagree, first check that both use
+the same graph, initial history, loss, gradient horizon and noise samples.
+For stochastic simulations, keep the key and `block_size` fixed.
+
+Methods that target the same derivative add contributions in different
+orders. Over a long float32 run, rounding can then change the gradient
+noticeably even when the losses agree. This affects `Autodiff` and
+`DelayAdjoint` alike, and also changes with `block_size`. When many
+contributions cancel, even float64 gradients differ in more digits than its
+precision suggests. The [gradient checkpointing
+page](../advanced/gradient_checkpointing.qmd#checking-the-gradient) shows an
+example.
+
+To check, repeat a representative loss and gradient in float64. Enable 64-bit
+mode before you build the network and recreate any inputs typed explicitly as
+float32. Compare each method with this reference, including the parameters
+that matter for your fit. For gradients close to zero, compare absolute
+differences.
+
+```python
+import jax
+
+jax.config.update("jax_enable_x64", True)  # before building the network
+```
 
 ---
 
@@ -469,9 +488,9 @@ For advanced use cases, TVB-Optim supports [Diffrax](https://docs.kidger.site/di
 **Limitations:**
 
 - **No stateful couplings** (no delayed connections, no history buffers)
-- **No auxiliary variable tracking** — auxiliaries returned by the dynamics function are discarded
-- **`VARIABLES_OF_INTEREST` is ignored** — output `ys` always has shape `[n_time, N_STATES, n_nodes]` and `variable_names` always equals `STATE_NAMES`. Use a native solver if you need VOI filtering.
-- **`result.dt` assumes a uniform `saveat`** — it is inferred as `saveat.ts[1] - saveat.ts[0]` at prepare time and is only meaningful for evenly spaced `SaveAt(ts=...)`. Downstream monitors that rely on a scalar `dt` will be wrong for non-uniform save grids.
+- **No auxiliary variable tracking**: auxiliaries returned by the dynamics function are discarded
+- **`VARIABLES_OF_INTEREST` is ignored**: output `ys` always has shape `[n_time, N_STATES, n_nodes]` and `variable_names` always equals `STATE_NAMES`. Use a native solver if you need VOI filtering.
+- **`result.dt` assumes a uniform `saveat`**: it is inferred as `saveat.ts[1] - saveat.ts[0]` at prepare time and is only meaningful for evenly spaced `SaveAt(ts=...)`. Downstream monitors that rely on a scalar `dt` will be wrong for non-uniform save grids.
 - Solution arrays may be padded with `inf` when using `max_steps`
 
 ::: {.callout-important}
@@ -589,6 +608,11 @@ result = solve(network, solver, t0=0.0, t1=1000.0, dt=0.1)
 ```
 
 
+With state-dependent noise, the choice of solver changes the equation you solve.
+`diffrax.Heun()` converges to the Stratonovich solution and `diffrax.Euler()` to
+the Itô solution. All native solvers, including the native `Heun()`, use Itô. With
+additive noise there is no difference. See [state-dependent noise](noise.qmd#ito).
+
 ## Solver Comparison & Recommendations
 
 | Feature | Native Solvers | Diffrax Solvers |
@@ -617,7 +641,7 @@ result = solve(network, solver, t0=0.0, t1=1000.0, dt=0.1)
 - You want advanced error control
 - Your couplings are instantaneous only
 
-**For most brain network simulations, start with Native solvers (Heun or RK4).**
+**For most brain network simulations, start with the native `Heun()` solver.**
 
 ---
 
