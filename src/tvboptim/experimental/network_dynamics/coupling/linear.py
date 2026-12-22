@@ -168,6 +168,10 @@ class DifferenceCoupling(InstantaneousCoupling):
     as it drives nodes toward common states. Automatically uses sparse-optimized
     computation for sparse graphs.
 
+    The same coupling can be written as ``LinearCoupling`` on a graph Laplacian,
+    which avoids per-connection differences but rounds near synchrony. See the
+    coupling guide.
+
     Parameters
     ----------
     source : str or list of str
@@ -420,6 +424,13 @@ class DelayedDifferenceCoupling(DelayedCoupling):
     This combines diffusive coupling with delayed transmission, useful for modeling
     synchronization dynamics with finite propagation speeds.
 
+    The sum is evaluated as ``sum_j w_ij x_j(t - tau_ij) - x_i(t) sum_j w_ij``.
+    Close to synchrony the two terms nearly cancel. The result then carries
+    rounding of order ``eps * |x_i| * sum_j w_ij`` where a sum of
+    per-connection differences would be exactly zero. This matters mostly in
+    float32 for states with a large common offset. Use float64 when small
+    deviations from synchrony are the quantity of interest.
+
     Parameters
     ----------
     source : str or list of str
@@ -443,13 +454,14 @@ class DelayedDifferenceCoupling(DelayedCoupling):
     DEFAULT_PARAMS = Bunch(G=1.0)
     PRE_USES_LOCAL = True
     PRE_PARAMS = ()
+    _APPEND_WEIGHT_SUM = True
 
     def pre_source(self, incoming_states, params):
-        """Carry the weight sum alongside the weighted source signals."""
-        return jnp.concatenate((incoming_states, jnp.ones_like(incoming_states[:1])))
+        """Send the raw source signals."""
+        return incoming_states
 
     def pre_target(self, summed, local_states, params):
-        """Subtract the current target once per unit of incoming weight."""
+        """Subtract the local state times the weight sum (last row of ``summed``)."""
         return summed[:-1] - local_states * summed[-1:]
 
     def pre(

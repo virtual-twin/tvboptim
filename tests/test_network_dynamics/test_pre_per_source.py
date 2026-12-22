@@ -523,6 +523,14 @@ def test_extreme_unread_history_keeps_gradient_finite():
 # ---------------------------------------------------------------------------
 
 
+def _split_sums(coupling, sources, weights):
+    """Weighted source factors as ``pre_target`` receives them."""
+    summed = coupling.pre_source(sources, coupling.params) @ weights.T
+    if coupling._APPEND_WEIGHT_SUM:
+        summed = jnp.concatenate((summed, weights.sum(axis=1)[None]))
+    return summed
+
+
 @pytest.mark.parametrize(
     "coupling",
     [c for c in BUILTINS if isinstance(c, SEPARABLE)],
@@ -544,7 +552,7 @@ def test_split_equals_pre(coupling):
         * weights[None],
         axis=-1,
     )
-    split = coupling.pre_target(coupling.pre_source(s, params) @ weights.T, x, params)
+    split = coupling.pre_target(_split_sums(coupling, s, weights), x, params)
     np.testing.assert_allclose(
         np.asarray(split), np.asarray(direct), rtol=1e-12, atol=1e-13
     )
@@ -598,21 +606,32 @@ def test_pre_params_declaration_is_validated(names):
         prepare(network, Heun(), t0=0.0, t1=DT, dt=DT)
 
 
-def test_kuramoto_split_at_synchrony_float32():
-    """At synchrony ``sin(theta_j - theta_i)`` is exactly zero per edge; the
-    split ``cos(theta_i) S - sin(theta_i) C`` cancels two weighted sums and
-    leaves rounding of order ``eps * sum_j w_ij``."""
+@pytest.mark.parametrize(
+    "coupling, magnitude",
+    [
+        (KuramotoCoupling(source="x", local="x"), lambda x: 1.0),
+        (DelayedKuramotoCoupling(source="x", local="x"), lambda x: 1.0),
+        (DelayedDifferenceCoupling(source="x", local="x"), abs),
+    ],
+    ids=lambda v: type(v).__name__ if hasattr(v, "pre") else "",
+)
+def test_split_at_synchrony_float32(coupling, magnitude):
+    """At synchrony the per-edge messages are exactly zero. The split cancels
+    two weighted sums and leaves rounding of order ``eps * sum_j w_ij`` times
+    the magnitude of the source factors."""
     n = 84
     rng = np.random.default_rng(8)
     weights = jnp.asarray(rng.random((n, n)), dtype=jnp.float32)
-    coupling = KuramotoCoupling(source="theta", local="theta")
-    bound = 4 * jnp.finfo(jnp.float32).eps * float(weights.sum(axis=1).max())
+    # Random weights leave up to about 6 of these units.
+    bound = 16 * jnp.finfo(jnp.float32).eps * float(weights.sum(axis=1).max())
     for value in [0.3, 100.0]:
-        theta = jnp.full((1, n), value, dtype=jnp.float32)
-        sources = coupling.pre_source(theta, coupling.params)
-        split = coupling.pre_target(sources @ weights.T, theta, coupling.params)
+        state = jnp.full((1, n), value, dtype=jnp.float32)
+        assert not jnp.any(coupling.pre(state, state, coupling.params))
+        split = coupling.pre_target(
+            _split_sums(coupling, state, weights), state, coupling.params
+        )
         assert split.dtype == jnp.float32
-        assert float(jnp.max(jnp.abs(split))) <= bound
+        assert float(jnp.max(jnp.abs(split))) <= bound * magnitude(value)
 
 
 def test_directed_ring_per_edge_parameter_unchanged_by_storing(monkeypatch):

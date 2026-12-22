@@ -346,6 +346,9 @@ class PrePostCoupling(AbstractCoupling):
     # None means all parameters. The default identity pre reads none.
     PRE_PARAMS: Optional[tuple[str, ...]] = ()
     _has_split = False
+    # True if pre_target expects sum_j w_ij as an extra last row. It is computed
+    # once per solve, which avoids gathering a constant source factor per edge.
+    _APPEND_WEIGHT_SUM = False
 
     def __init_subclass__(cls, **kwargs):
         """Declarations belong to the implementation of pre they describe.
@@ -367,6 +370,8 @@ class PrePostCoupling(AbstractCoupling):
         cls._has_split = all(
             base is not PrePostCoupling and owner in base.__mro__ for base in factors
         )
+        if factors[1] not in defining_class("_APPEND_WEIGHT_SUM").__mro__:
+            cls._APPEND_WEIGHT_SUM = False
 
     # ========================================================================
     # Shared Helper Methods
@@ -496,7 +501,10 @@ class PrePostCoupling(AbstractCoupling):
         local = jax.ShapeDtypeStruct((n_local, n_target), dtype)
 
         def split(s, x, p):
-            return self.pre_target(self.pre_source(s, p), x, p)
+            summed = self.pre_source(s, p)
+            if self._APPEND_WEIGHT_SUM:
+                summed = jnp.concatenate((summed, jnp.ones_like(summed[:1])))
+            return self.pre_target(summed, x, p)
 
         result = jax.eval_shape(split, incoming, local, params)
         if tuple(result.shape) != (n_out, n_target):
@@ -532,9 +540,12 @@ class PrePostCoupling(AbstractCoupling):
             target = local[:, :, None] if endpoints is None else local[:, endpoints[0]]
         return self.pre(incoming, target, params)
 
-    def _post_summed(self, summed, local, params, mode):
+    def _post_summed(self, summed, local, params, data, mode):
         """Apply the optional target factor after reduction, then post."""
         if mode == "split":
+            if self._APPEND_WEIGHT_SUM:
+                weight_sum = data.weight_sum.astype(summed.dtype)
+                summed = jnp.concatenate((summed, weight_sum))
             summed = self.pre_target(summed, local, params)
         return self.post(summed, local, params)
 
@@ -617,9 +628,20 @@ class PrePostCoupling(AbstractCoupling):
         params: Bunch,
         graph: AbstractGraph,
     ) -> Bunch:
-        """Align declared edge parameters once per forward pass."""
+        """Prepare values that stay fixed during one forward pass."""
         coupling_data = coupling_data.copy()
         coupling_data.aligned_edge_params = self._normalize_edge_params(params, graph)
+        if self._APPEND_WEIGHT_SUM:
+            from ..graph.sparse import SparseGraph
+
+            sparse = isinstance(graph, SparseGraph)
+            weights = graph.weights.data if sparse else graph.weights
+            coupling_data.weight_sum = _sum_edge_messages(
+                jnp.ones((1, *weights.shape), weights.dtype),
+                graph,
+                coupling_data.get("_source_mask"),
+                _sparse_endpoints(coupling_data, graph) if sparse else None,
+            )
         return coupling_data
 
     def _format_state_list(self, states, with_subscript: bool = False) -> str:
@@ -916,7 +938,7 @@ class InstantaneousCoupling(PrePostCoupling):
             )
             summed = _sum_edge_messages(messages, graph, source_mask, endpoints)
 
-        return self._post_summed(summed, local_states, params, mode)
+        return self._post_summed(summed, local_states, params, coupling_data, mode)
 
     def compute(
         self,
@@ -1440,7 +1462,7 @@ class DelayedCoupling(PrePostCoupling):
         summed = self._reduce_history(
             local_states, coupling_data, coupling_state, params, graph, mode
         )
-        return self._post_summed(summed, local_states, params, mode)
+        return self._post_summed(summed, local_states, params, coupling_data, mode)
 
     def _reduce_history(
         self, local_states, coupling_data, coupling_state, params, graph, mode

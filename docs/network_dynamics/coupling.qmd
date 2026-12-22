@@ -197,6 +197,26 @@ def pre(self, incoming_states, local_states, params):
 
 This enables synchronization dynamics where coupling strength depends on state mismatch.
 
+### Difference coupling as linear coupling {#laplacian}
+
+The local state `x_i` is the same in every term of the sum, so difference coupling equals linear coupling with the negative graph Laplacian as weights:
+
+$$
+\sum_j w_{ij}(x_j - x_i) = \sum_j L_{ij}\, x_j, \qquad L = W - \text{diag}\Big(\sum_j w_{ij}\Big)
+$$
+
+```python
+laplacian = weights - jnp.diag(weights.sum(axis=1))
+network = Network(dynamics, LinearCoupling(source='x', G=1.0), DenseGraph(laplacian))
+```
+
+Without delays, this replaces per-connection differences with one matrix product and is often faster on dense graphs. With delays there is no speed advantage, because `DelayedDifferenceCoupling` already sums the weights separately. Keep in mind:
+
+- **Delays:** use `DelayedLinearCoupling` and set the diagonal delays to zero, so that the local term stays instantaneous. The local term then comes from the history and is fixed within a step, even with `recompute_coupling_per_stage=True`. `DelayedDifferenceCoupling` can update it at each stage.
+- **Shared graph:** every coupling in the network sees the modified weights.
+- **Fitted weights:** compute the diagonal from the current weights inside the loss. Otherwise it no longer matches them.
+- **Precision:** near synchrony large terms cancel, as described for [separable transforms](#separable).
+
 ## Output Channels
 
 Each coupling input declares a width in `COUPLING_INPUTS`, and its coupling must produce exactly that many channels. Elementwise couplings (`LinearCoupling`, `DifferenceCoupling`, `KuramotoCoupling` and their delayed variants) declare `N_OUTPUT_STATES = PER_SOURCE`: one channel per source state, in order:
@@ -260,7 +280,7 @@ The `pre()` body is identical in every case: it performs only elementwise math o
 
 `LinearCoupling` now uses the optimized incoming-only path directly. `FastLinearCoupling` is a deprecated compatibility wrapper that maps its historical `local_states=...` spelling to `LinearCoupling(source=...)`; new code should use `LinearCoupling`.
 
-## Separable target-dependent `pre()`
+## Separable target-dependent `pre()` {#separable}
 
 A `pre()` that reads the target state but separates as $\text{pre}(s_j, x_i) = \sum_k a_k(s_j)\, b_k(x_i)$ can keep the node path by declaring both sides, as `KuramotoCoupling` and `DelayedKuramotoCoupling` do:
 
@@ -273,7 +293,7 @@ A `pre()` that reads the target state but separates as $\text{pre}(s_j, x_i) = \
         return jnp.cos(local_states) * S - jnp.sin(local_states) * C
 ```
 
-`pre()` stays the reference and is used where the split does not apply (non-scalar `PRE_PARAMS`, or a subclass that overrides `pre()` without restating both methods). The split subtracts weighted sums instead of per-connection terms, so it loses precision where they cancel: at Kuramoto synchrony it leaves rounding of order `eps * sum_j w_ij` instead of exact zero.
+`pre()` stays the reference and is used where the split does not apply (non-scalar `PRE_PARAMS`, or a subclass that overrides `pre()` without restating both methods). The split subtracts weighted sums instead of per-connection terms, so it loses precision where they cancel: at Kuramoto synchrony it leaves rounding of order `eps * sum_j w_ij` instead of exact zero. `DelayedDifferenceCoupling` is evaluated the same way, and its rounding also grows with the size of the state, `eps * |x_i| * sum_j w_ij`. If small deviations around a large common value matter, use float64.
 
 ## Custom `pre()` migration and edge parameters
 

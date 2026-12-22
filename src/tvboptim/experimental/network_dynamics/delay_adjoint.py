@@ -184,7 +184,11 @@ class DelayedRead(NamedTuple):
 
         def compute(state):
             return self.coupling._post_summed(
-                summed, state[self.data.local_indices], self.params, self.mode
+                summed,
+                state[self.data.local_indices],
+                self.params,
+                self.data,
+                self.mode,
             )
 
         return compute

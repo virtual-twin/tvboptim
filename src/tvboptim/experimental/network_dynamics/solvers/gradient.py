@@ -56,9 +56,10 @@ class Autodiff(GradientMethod):
             ``horizon`` is the *gradient horizon* (how far back credit is
             assigned, set by the slowest timescale of interest). When both
             are set, ``block_size`` tiles ``horizon`` (each window is
-            rematerialized as ``W / block_size`` blocks); the clean case is
-            ``W % block_size == 0`` and ``n_steps % W == 0``, with remainders
-            handled by a tail scan.
+            rematerialized as ``W / block_size`` blocks). A ``W`` that is not
+            a multiple of ``block_size`` is rounded to the nearest multiple,
+            at least one block, with a warning. If ``n_steps`` is not a
+            multiple of the resulting window, the last window is shorter.
 
             Severing the carry bounds the gradient horizon but does **not** by
             itself bound activation memory: the full output is still stacked
