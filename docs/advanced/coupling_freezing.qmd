@@ -50,15 +50,13 @@ refreshes `node_coupling` after the step is taken, for the next step. Frozen
 coupling is therefore not an option a TVB user selects; it is wired into the
 integrators, and getting per-stage coupling would mean rewriting `scheme`.
 
-There is a fairness point that also explains *why* TVB never needed to surface
-the choice: its long-range coupling is always a delayed gather over the history
-buffer, evaluated on the integer-step grid. In that delayed regime, as the next
-sections show, per-stage evaluation reads the *same* buffer entry the frozen
-one does, so the flag has nothing to change and there was nothing to expose.
-That is a statement about the flag, not a clean bill of health for the
-accuracy: both variants evaluate the delayed coupling at the step-start time,
-which costs an order. The delayed sections below separate those two claims
-carefully, because it is easy to read the first as implying the second.
+TVB also never needed to surface the choice. Its long-range coupling is always
+a delayed gather over the history buffer, evaluated on the integer-step grid. In
+that regime per-stage evaluation reads the *same* buffer entry the frozen one
+does, so there was nothing to expose. That is a statement about the flag, not
+about accuracy: a read rounded to the step grid is first order whichever way the
+flag is set. The delayed sections below keep these two claims apart and show how
+to recover the lost order.
 
 `tvboptim` keeps the same default but makes it a visible knob, and supports
 instantaneous (non-delayed) coupling too, which is the case where the assumption
@@ -73,13 +71,13 @@ across one step, the rest of this page makes the assumption and its consequences
 explicit, so you can tell when it is free, when it costs you, and which side of
 the flag your model wants:
 
-- For delayed coupling, the regime brain-network simulations actually run in
-  (usually with noise), freezing is **free**: for a coupling that reads only the
-  history, it is bit-identical to per-stage, so the flag buys nothing and costs
-  the extra gathers. It is free because per-stage does not move the delayed
-  read, not because the read is accurate. Both variants evaluate the delayed
-  term at the step-start time, which drops the solve to first order, and no
-  setting of this flag recovers it.
+- For delayed coupling, the regime brain-network simulations usually run in,
+  freezing is **free** when the coupling reads only the history: it is
+  bit-identical to per-stage, so the flag buys nothing and costs the extra
+  gathers. The accuracy of the delayed term is set by `history_interpolation`
+  instead. The default rounds each delay to whole steps and is first order.
+  `"linear"` makes the delayed term second order under Heun and RK4, still with
+  one coupling evaluation per step.
 - For fast, state-dependent *instantaneous* coupling it is a genuine
   approximation: freezing drops the coupling term to first order. Often still
   benign, because a region averages many inputs, but in strongly synchronized or
@@ -138,6 +136,7 @@ C_HEUN = "#0072B2"    # blue
 C_RK4 = "#009e0b"     # green
 C_FROZEN = "#E69F00"  # orange
 C_PERSTAGE = "#0072B2"  # blue   (frozen runs use Heun)
+C_ROUNDED = "#999999"  # gray
 C_TRUTH = "black"
 
 
@@ -193,43 +192,45 @@ T1, DT = 10000.0, 1.0
 N_SWEEP = [50, 100, 200, 400]
 
 
-def bench_solve(net, solver, n_warmup=1, n_runs=5):
-    solve_fn, cfg = prepare(net, solver, t0=0.0, t1=T1, dt=DT)
-    solve_fn = jax.jit(solve_fn)
-    for _ in range(n_warmup):
-        jax.block_until_ready(solve_fn(cfg).ys)
-    times = []
+def bench_group(cases, n_runs=5):
+    """Time several (network, solver) cases and return the fastest run of each."""
+    fns = {}
+    for name, (net, solver) in cases.items():
+        solve_fn, cfg = prepare(net, solver, t0=0.0, t1=T1, dt=DT)
+        fns[name] = (jax.jit(solve_fn), cfg)
+        jax.block_until_ready(fns[name][0](cfg).ys)  # compile and warm up
+    times = {name: [] for name in fns}
+    # Interleave the cases so a slow phase of the machine does not hit only one.
     for _ in range(n_runs):
-        t = time.perf_counter()
-        jax.block_until_ready(solve_fn(cfg).ys)
-        times.append(time.perf_counter() - t)
-    return float(np.median(times))
+        for name, (fn, cfg) in fns.items():
+            t = time.perf_counter()
+            jax.block_until_ready(fn(cfg).ys)
+            times[name].append(time.perf_counter() - t)
+    return {name: min(ts) for name, ts in times.items()}
 
 
-@cache("coupling_freeze_perf_v2", redo=False)
+@cache("coupling_freeze_perf_v3", redo=False)
 def run_perf_sweep():
+    multi_stage = {
+        f"{name}_{mode}": make(recompute_coupling_per_stage=rec)
+        for name, make in [("Heun", Heun), ("RK4", RungeKutta4)]
+        for mode, rec in [("frozen", False), ("perstage", True)]
+    }
     out = {"N": N_SWEEP, "delay": {}, "instant": {}}
-    # Local baseline: no coupling term, so the delay gather is absent.
-    out["delay"]["baseline"] = [
-        bench_solve(local_only_network(n), Euler()) for n in N_SWEEP
-    ]
-    # Single-stage Euler always evaluates coupling once (it has one stage), so
-    # it doubles as the "frozen" reference the multi-stage solvers collapse to.
-    out["delay"]["Euler"] = [
-        bench_solve(delay_network(0.05, n), Euler()) for n in N_SWEEP
-    ]
-    for name, make in [("Heun", Heun), ("RK4", RungeKutta4)]:
-        for mode, rec in [("frozen", False), ("perstage", True)]:
-            out["delay"][f"{name}_{mode}"] = [
-                bench_solve(delay_network(0.05, n), make(recompute_coupling_per_stage=rec))
-                for n in N_SWEEP
-            ]
+    for n in N_SWEEP:
+        # Local baseline: no coupling term, so the delay gather is absent.
+        cases = {"baseline": (local_only_network(n), Euler())}
+        # Euler has one stage, so it always evaluates the coupling once and is
+        # the reference the frozen multi-stage solvers collapse to.
+        for name, solver in {"Euler": Euler(), **multi_stage}.items():
+            cases[name] = (delay_network(0.05, n), solver)
+        for name, seconds in bench_group(cases).items():
+            out["delay"].setdefault(name, []).append(seconds)
     # Non-delay comparison at the largest size.
-    n = N_SWEEP[-1]
-    for name, make in [("Heun", Heun), ("RK4", RungeKutta4)]:
-        tf = bench_solve(instant_network(0.05, n), make(recompute_coupling_per_stage=False))
-        tp = bench_solve(instant_network(0.05, n), make(recompute_coupling_per_stage=True))
-        out["instant"][name] = (tf, tp)
+    net = instant_network(0.05, N_SWEEP[-1])
+    t = bench_group({name: (net, solver) for name, solver in multi_stage.items()})
+    for name in ("Heun", "RK4"):
+        out["instant"][name] = (t[f"{name}_frozen"], t[f"{name}_perstage"])
     return out
 
 
@@ -289,7 +290,9 @@ the negligible local part. The solver's stage count stops mattering, which is th
 whole point of freezing.
 
 Per-stage breaks that collapse: it re-pays the gather on every stage, so the cost
-scales with the stage count (the printed factors above) instead of staying flat.
+grows with the stage count instead of staying flat. The printed factors are close
+to the stage count at most sizes. They can exceed it at some sizes, so time your
+own network if the factor matters.
 This is not special to delays. Instantaneous dense coupling shows the same
 pattern, because a dense matrix product is just as much the bottleneck as a
 history gather. What *is* special about the delayed case is that per-stage buys
@@ -309,7 +312,7 @@ and per-stage trajectories coincide exactly, with and without noise:
 
 ```{python}
 #| label: fig-delay-flag-inert
-#| fig-cap: "Mean V across regions for `DelayedLinearCoupling`, frozen (solid) vs per-stage (dashed), without and with noise. The dashed per-stage curve sits exactly on top of the frozen one; the legend reports the largest absolute difference over the whole trajectory, which is zero in both panels. This holds because the coupling term reads only the history buffer; the two sections below show that it does not extend to delayed couplings that also read the local state, and that neither variant is second order."
+#| fig-cap: "Mean V across regions for `DelayedLinearCoupling`, frozen (solid) vs per-stage (dashed), without and with noise. The dashed per-stage curve sits exactly on top of the frozen one; the legend reports the largest absolute difference over the whole trajectory, which is zero in both panels. This holds because the coupling term reads only the history buffer. The next section shows delayed couplings that also read the local state, where the two differ."
 #| echo: true
 #| code-fold: true
 #| code-summary: "Plotting code"
@@ -377,14 +380,19 @@ for name, make in family:
 Only the history-only coupling is exempt. The delayed *gather* never moves
 between stages, but anything the coupling computes from the current state does.
 
-### Freezing is free, but the delayed read is still first order
+### `history_interpolation` sets the order of the delayed term {#delay-order}
 
-Here is the part the bit-identity hides. Heun's corrector ought to evaluate the
-coupling at `t_{n+1}`. It evaluates it at `t_n`, because the read indices are
-built from `delays / dt` and know nothing about stage time. That is the
-rectangle rule where the trapezoid was intended: the delayed coupling term is
-treated to zeroth order across the step, and the solve drops to **first order**.
-Per-stage does not fix it, because per-stage reads the same entry.
+Two first-order errors can enter a delayed read. Neither depends on the flag.
+
+- **Rounding.** By default each delay is rounded to a whole number of steps.
+- **Timing.** The coupling is evaluated once, at the start of the step, and held.
+  Heun and RK4 need its average over the step, which is its value half a step
+  later. Holding the early value acts like lengthening every delay by `dt/2`.
+
+`history_interpolation="linear"` removes both. It blends the two stored samples
+around each delay instead of rounding, and it reads `dt/2` later under Heun and
+RK4 to correct the timing. The delayed term is then second order, still with one
+coupling evaluation per step.
 
 We measure the order without a reference solution, from successive step
 halvings: if the global error scales as `dt^p`, then `|y(dt) - y(dt/2)|` scales
@@ -392,7 +400,7 @@ as `dt^p` too, and the slope on a log-log plot is `p`.
 
 ```{python}
 #| label: fig-delay-order
-#| fig-cap: "Convergence of Heun, measured by successive step halving on a deterministic network. Instantaneous coupling behaves as the flag advertises: frozen is first order, per-stage recovers Heun's second order. The two delayed curves lie on top of each other on the first-order line: the flag does not move them, because the delayed term is read at the step-start time either way. The delayed runs use linear `history_interpolation`, so no delay-rounding error is present and the gap to the instantaneous per-stage line is purely the stage-time question. Dotted lines are reference slopes 1 and 2."
+#| fig-cap: "Convergence of Heun, measured by successive step halving on a deterministic network. Instantaneous coupling: frozen is first order, per-stage recovers Heun's second order. Delayed coupling: the default rounded read (gray) has the largest differences and falls unevenly, because the rounding error changes with `dt`. Linear `history_interpolation` is second order, and its frozen and per-stage curves lie on top of each other. Dotted lines are reference slopes 1 and 2."
 #| echo: true
 #| code-fold: true
 #| code-summary: "Convergence-order study"
@@ -421,14 +429,12 @@ def instant_net():
     return Network(oscillator(), {"instant": LinearCoupling(source="V", G=0.05)}, gi6)
 
 
-# The delayed runs use history_interpolation="linear" so that rounding tau to
-# the nearest whole step contributes no error of its own, and what is left on
-# the plot is purely the stage-time question.
 series = [
     ("instantaneous, frozen", instant_net, False, C_FROZEN, "o-"),
     ("instantaneous, per-stage", instant_net, True, C_PERSTAGE, "s-"),
-    ("delayed, frozen", delayed_net(True), False, C_EULER, "o--"),
-    ("delayed, per-stage", delayed_net(True), True, C_RK4, "s--"),
+    ("delayed, rounded (default)", delayed_net(False), False, C_ROUNDED, "^-"),
+    ("delayed, linear, frozen", delayed_net(True), False, C_EULER, "o-"),
+    ("delayed, linear, per-stage", delayed_net(True), True, C_RK4, "s--"),
 ]
 
 h = dts_ord[:-1]
@@ -442,86 +448,43 @@ for name, make, ps, color, style in series:
 for p, lab in [(1, "order 1"), (2, "order 2")]:
     guide = 3e-4 * (h / h[0]) ** p
     ax.loglog(h, guide, "k:", lw=0.8)
-    ax.text(h[0], guide[0], lab, fontsize=8, va="bottom", ha="right")
+    ax.text(h[-1], guide[-1], lab, fontsize=8, va="top", ha="left")
 ax.set_xlabel("dt")
 ax.set_ylabel("|y(dt) - y(dt/2)|")
 ax.legend(fontsize=8)
 fig.tight_layout()
 ```
 
-Instantaneous coupling does exactly what this page promises: frozen is first
-order, per-stage buys back Heun's second. Delayed coupling stays on the
-first-order line under both settings. The delayed term never sees stage time, so
-there is nothing for per-stage recomputation to refine, which is the same
-sentence that explains the bit-identity, read for its cost rather than its
-benefit.
+Instantaneous coupling behaves as the flag suggests: frozen is first order,
+per-stage buys back Heun's second. For delayed coupling the read makes the
+difference and the flag does not. The rounded read stays near first order. The
+linear read reaches second order with the coupling frozen.
 
-The delayed curves above enable `history_interpolation` deliberately. Without it
-the read also rounds each `τ` to the nearest whole step, adding a second,
-unrelated first-order error whose size jumps around as `dt` crosses the rounding
-boundaries. That error is worth removing (it is what `history_interpolation` is
-for) but it would only obscure the point here,
-which is that even a delay read exactly at `τ` is read at the wrong *time*.
+Three limits apply:
 
-::: {.callout-note title="Future work: stage-aware delayed reads"}
-`history_interpolation="linear"` already
-makes the history read continuous *in the delay*: it blends the two buffer
-samples bracketing `τ` rather than rounding to the nearest. It does not make the
-read continuous *in time*, which is what the corrector stage needs.
+- **Second order is the ceiling.** RK4 with a delayed coupling is also second
+  order, because linear interpolation and the half-step correction both stop
+  there. Its error can still be smaller than Heun's.
+- **Couplings that read the local state need both settings.** For
+  `DelayedDifferenceCoupling` and `DelayedKuramotoCoupling`, freezing also holds
+  the local state. They reach second order only with
+  `history_interpolation="linear"` *and* `recompute_coupling_per_stage=True`,
+  which costs one coupling evaluation per stage.
+- **Delays shorter than `dt/2` cannot be corrected.** The read would fall inside
+  the current step. If such a connection carries weight, the network drops back
+  to first order. `warn_on_delay_clamp=True` on the coupling reports this.
 
-There is a sharper way to say what freezing costs. Heun's coupling contribution
-over a step should be `h/2·(c(t_n) + c(t_{n+1}))`, which equals `h·c(t_n + h/2)`
-to third order. Freezing uses `h·c(t_n)` instead. Since `c(t) = G·W·g(y(t − τ))`,
-evaluating the coupling half a step early is indistinguishable from lengthening
-every delay by `h/2`:
+::: {.callout-note title="When is the linear read worth it?"}
+It reads two samples per connection instead of one, so each step costs more. It
+pays off in deterministic runs, where second order lets you take larger steps. It
+is also required for gradients with respect to delays or conduction speed.
 
-> Freezing the delayed coupling silently adds `dt/2` to every delay.
-
-That is checkable, and it checks out: a frozen run at delay `τ` matches a
-stage-aware run at delay `τ + dt/2` to `O(h²)`, while it differs from a
-stage-aware run at the same `τ` at `O(h)`.
-
-It also hands us the cheap fix. Subtract `dt/2` from the delays before the
-(interpolated) read and the frozen coupling becomes second-order accurate, at one
-coupling evaluation per step and no per-stage plumbing at all. Measured order
-2.00 under Heun. This is not a Heun accident: `Σ bᵢcᵢ = 1/2` is the order-2
-condition of any Runge-Kutta method, so the leading error cancels generally. It
-stops at second order, because cancelling the next term would need
-`Σ bᵢcᵢ² = 1/4`, and RK4 has `1/3`.
-
-One catch, and it is the same local-state distinction as above: for a coupling
-whose `pre()` reads the current state, freezing also freezes *that*, and no delay
-shift repairs it. Those couplings additionally need per-stage evaluation of the
-cheap local arithmetic, which touches no history.
-
-Going beyond second order needs a genuinely stage-aware read (`τ/dt - c` steps
-back for a stage at `t_n + c·dt`) *and* a history interpolant accurate enough not
-to cap it: the global order is `min(p, q)` for a method of order `p` and a history
-interpolant of accuracy order `q`, and linear interpolation has `q = 2`. Cubic
-Hermite has `q = 4` and needs no extra `f` evaluations, because `k1` is already
-the exact derivative at every grid point and only has to be stored. The awkward
-part is plumbing: `compute()` cannot recover `c` from its `t` argument, since
-Heun's corrector time `t + dt` is numerically the next step's start time. Both
-variants require `τ ≥ c·dt` per edge; a shorter delay needs a value from inside
-the step being taken, the overlapping-delay case that continuous DDE solvers such
-as Julia's [`DelayDiffEq.jl`](https://github.com/SciML/DelayDiffEq.jl) resolve by
-iterating.
-
-**Does noise excuse it?** Not this one. The stochastic term caps the *strong,
-pathwise* order at ≤ 1 (next section), which is why a higher-order drift scheme
-does not improve pathwise accuracy. But the frozen-coupling error is not pathwise
-noise. It is a deterministic bias of `+dt/2` on every delay, identical in every
-realization, and averaging no more removes it than averaging removes Euler's
-amplitude inflation. On the Desikan-Killiany connectome with Kuramoto
-oscillators, the order parameter shifts by up to 2.8% at `dt = 1 ms`, halving to
-0.6% at `dt = 0.5 ms` (first order in `dt`, as predicted), and the shift is
-largest at the slow conduction speeds where the network is most delay-sensitive.
+With noise, compare it with the uncertainty of your statistic. The rounding and
+timing errors are biases, so averaging over realizations does not remove them.
+But they can be much smaller than the sampling error of a finite recording. Then
+the default read is the better choice. See
+[choosing a step size](../network_dynamics/performance.qmd#step-size) for a check.
 :::
-
-Noise reinforces the default from the other direction: it also caps the
-convergence order (shown in *Noise caps the order* below), so where a coupling
-treatment would lower the drift order at all, the noise has already capped the
-total and the per-stage cost buys nothing.
 
 # Solver order in practice
 
@@ -663,21 +626,29 @@ fig.tight_layout()
 ```
 
 Without noise the schemes show their textbook orders. Switch noise on and Heun's
-second-order drift no longer pays: explicit fixed-step SDE schemes are capped at
-**strong order ≤ 1**, with the half-order Brownian increment `√Δt` as the
-bottleneck.
+second-order drift no longer improves the pathwise order: with one Gaussian
+increment per step, fixed-step schemes are capped at **strong order ≤ 1**.
 
 $$
 \text{overall strong order} = \min(\text{drift order},\ \text{noise-limited order}) \le 1
 $$
 
 Additive noise holds both schemes at order 1; general multiplicative noise drops
-Euler–Maruyama to order 1/2, and Heun's frozen-diffusion step does not recover
-it. Monte-Carlo error across realizations (`~1/√M`) usually sits on top of both.
+Euler-Maruyama to order 1/2, and Heun's frozen-diffusion step does not recover
+it.
+
+Strong order asks how well one noisy path is reproduced. Brain network models are
+usually compared through statistics such as means, variances, spectra or
+functional connectivity, and that is a question of **weak order**. With additive
+noise, Heun and RK4 have weak order 2 and Euler has weak order 1, provided every
+stage sees the full drift. RK4 needs twice as many drift evaluations as Heun for
+the same weak order, so Heun is the usual choice for noisy runs. Freezing an
+instantaneous coupling can reduce the weak order to 1. Whether that is
+visible depends on how large the sampling error of your statistic is.
 
 ## Why not just use Euler?
 
-If noise caps everything at order 1, why pay for Heun? Because order is the
+If noise caps the pathwise order at 1, why pay for Heun? Because order is the
 *slope* of error against `dt`, not the error at the `dt` you run, and it says
 nothing about whether the scheme keeps the shape of an oscillation.
 
@@ -898,11 +869,9 @@ average at all. So the benign case rests on the sources staying independent.
 
 That is where **noise helps**, and it is in almost every real model. Independent
 per-node noise continually desynchronizes the sources, holding the network on the
-averaging curve rather than letting it drift into lockstep, and as *Noise caps
-the order* showed, the stochastic term already pins the scheme to strong order
-≤ 1, so the order that per-stage would buy back is below the noise floor anyway.
-On both counts noise pushes instantaneous coupling further into the regime where
-freezing is invisible.
+averaging curve rather than letting it drift into lockstep. The remaining
+frozen-coupling bias is then often smaller than the sampling error of a finite
+noisy recording.
 
 Noise is not a cure-all, though. Where coupling is strong enough to synchronize
 the sources *despite* the noise (slow-wave states, seizures), or where
@@ -915,23 +884,18 @@ did there. That is precisely when to pay for `recompute_coupling_per_stage=True`
 
 - Keep the default `recompute_coupling_per_stage=False`. For instantaneous
   coupling it is usually accurate, because a region averages many desynchronized
-  inputs. For delayed coupling the flag cannot help: the delayed read ignores
-  stage time, so per-stage returns the same numbers (identically so, when the
-  coupling reads only the history) at the cost of an extra gather per stage.
-  Either way the default evaluates the coupling once per step instead of once
-  per stage, so it is faster by roughly the solver's stage count.
-- Do not read "the flag changes nothing for delayed coupling" as "delayed
-  coupling is accurate". Both settings evaluate the delayed term at the
-  step-start time, which is equivalent to lengthening every delay by `dt/2` and
-  pins a delayed network to first order under Heun and RK4 alike. That is a
-  deterministic bias, not a fluctuation, so noise does not average it away.
-  Recovering the order needs either the half-step delay shift or a stage-aware
-  history read; see the callout above. Today the only lever is a smaller `dt`,
-  which shrinks the bias linearly, and this flag is not it.
+  inputs. For delayed coupling that reads only the history, the flag returns
+  identical numbers at the cost of an extra gather per stage. The default
+  evaluates the coupling once per step instead of once per stage, so it is
+  faster by up to the solver's stage count.
+- For delayed networks, `history_interpolation` controls the order. The default
+  rounds delays to whole steps and is first order. Use `"linear"` for accurate
+  deterministic runs and for delay gradients. Couplings that also read the local
+  state need `recompute_coupling_per_stage=True` as well.
 - Noise reinforces the default, and almost every real model has it. Independent
-  per-node noise keeps the sources desynchronized (so the averaging holds) and
-  caps the strong order at ≤ 1 (so the method order per-stage would recover sits
-  below the noise floor).
+  per-node noise keeps the sources desynchronized (so the averaging holds),
+  and the remaining bias is often smaller than the sampling error of a finite
+  recording. Check it by halving `dt` if your statistic is sensitive.
 - Reach for `recompute_coupling_per_stage=True` only when instantaneous coupling
   is fast *and* the averaging fails: strong synchronizing coupling (slow-wave
   states, seizures), hub- or heavy-tail-dominated inputs, or deterministic and
@@ -939,11 +903,11 @@ did there. That is precisely when to pay for `recompute_coupling_per_stage=True`
 - Euler is unaffected (single stage). The flag changes only multi-stage solvers
   (Heun, RK4) on the Network path; bare dynamics has no coupling, and external
   inputs are always evaluated per stage regardless of the flag.
-- Noise caps the convergence order, but do not read that as "Euler is enough".
+- Noise caps the pathwise order, but do not read that as "Euler is enough".
   For oscillatory models Heun and RK4 still hold the right amplitude and phase at
   the step sizes you actually use; Euler inflates the oscillation. Pick the drift
   scheme for stability, not for its asymptotic order under noise.
 
 See [Solvers](../network_dynamics/solvers.qmd) for the solver basics and
-[Gradient Checkpointing](gradient_checkpointing.qmd) for the other `NativeSolver`
-knob.
+the [performance guide](../network_dynamics/performance.qmd) for the other
+settings that trade time, memory and accuracy.

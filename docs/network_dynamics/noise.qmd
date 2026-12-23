@@ -20,7 +20,7 @@ $$
 
 where $f$ is the deterministic drift (dynamics), $g$ is the diffusion coefficient (noise intensity), and $d\mathbf{W}$ is Brownian motion.
 
-The noise framework provides the diffusion coefficient $g(t, \mathbf{x}, \theta)$, while Diffrax SDE solvers handle the Brownian motion integration.
+The noise framework provides the diffusion coefficient $g(t, \mathbf{x}, \theta)$, while the solver draws the Brownian increments and integrates the equation.
 
 # The AbstractNoise Interface
 
@@ -184,6 +184,19 @@ plt.show()
 
 The noise intensity increases during large amplitude excursions, creating state-dependent variability.
 
+## Itô or Stratonovich? {#ito}
+
+When the noise depends on the state, the equation alone does not fix the solution. You also have to say at which state the diffusion $g$ is evaluated within a step. The two common conventions give different means and variances:
+
+- **Itô** evaluates $g$ at the start of the step. All native solvers (`Euler`, `Heun`, `RungeKutta4`) use this convention.
+- **Stratonovich** corresponds to averaging $g$ over the step. `diffrax.Heun()` converges to this solution.
+
+The native `Heun()` and `diffrax.Heun()` therefore solve different equations when the noise is state-dependent. With additive noise the two conventions agree.
+
+If your model is defined in the Stratonovich sense and each state is driven by its own noise, add the correction $\tfrac{1}{2}\, g\, \partial g / \partial x$ to the drift and use a native solver.
+
+State-dependent noise also limits accuracy. The noise part is only as accurate as the Euler-Maruyama method for every native solver, so a higher-order solver improves the drift but not the noise. [Compare two step sizes](performance.qmd#step-size) before trusting a statistic.
+
 # Comparison: Additive vs Multiplicative
 
 ```{python}
@@ -264,6 +277,6 @@ The noise framework enables stochastic simulations of network dynamics:
 - **Additive noise**: Constant variance, simplest model of background fluctuations
 - **Multiplicative noise**: State-dependent variance, captures amplitude-dependent variability
 - **Selective application**: Target specific state variables with `apply_to` parameter
-- **Integration**: Works with both native solvers (Euler automatically handles noise) and Diffrax SDE solvers
+- **Integration**: Works with all native solvers and with Diffrax SDE solvers
 
 The diffusion coefficient determines how noise enters the system, enabling realistic models of intrinsic neural variability.

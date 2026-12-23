@@ -981,7 +981,9 @@ preparation.
 JAX unrolls static group loops while tracing local vector fields. More groups
 produce more separately lowered calls and fragment forward and reverse
 programs. Use groups for distinct neural populations, not merely for parameter
-management—especially when differentiating on GPUs.
+management, especially when differentiating on GPUs.
+
+For general performance settings, see the [performance guide](performance.qmd).
 
 Prefer, in order:
 
@@ -1512,10 +1514,13 @@ fig.tight_layout()
 plt.show()
 ```
 
-The curve in @fig-heterogeneous-group-scaling-v050 should rise as separately
-lowered vector fields and signal packing fragment the traced program, although
-each route still performs one transport.
-Its slope depends on device, JAX/XLA version, node count, and group widths. If
+In @fig-heterogeneous-group-scaling-v050 the instantaneous runtimes and all
+compile times rise with the number of groups, because separately lowered vector
+fields and signal packing fragment the traced program. Delayed runtimes stay
+close to the homogeneous network: each route still performs one transport, and
+the delayed transport dominates. Single runs can be much slower than the median,
+which widens the shaded range.
+The slopes depend on device, JAX/XLA version, node count, and group widths. If
 only the plot changes, `@cache` reuses the measured table. Workload-option edits
 invalidate the source-stamped cache; after changing a benchmark helper, bump the
 cache key or delete `cache/heterogeneous_networks_benchmark` before rendering.

@@ -442,6 +442,15 @@ class DelayedDifferenceCoupling(DelayedCoupling):
     N_OUTPUT_STATES = PER_SOURCE
     DEFAULT_PARAMS = Bunch(G=1.0)
     PRE_USES_LOCAL = True
+    PRE_PARAMS = ()
+
+    def pre_source(self, incoming_states, params):
+        """Carry the weight sum alongside the weighted source signals."""
+        return jnp.concatenate((incoming_states, jnp.ones_like(incoming_states[:1])))
+
+    def pre_target(self, summed, local_states, params):
+        """Subtract the current target once per unit of incoming weight."""
+        return summed[:-1] - local_states * summed[-1:]
 
     def pre(
         self, delayed_states: jnp.ndarray, local_states: jnp.ndarray, params: Bunch

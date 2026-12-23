@@ -39,6 +39,7 @@ from .result import (
     wrap_native_result,
 )
 from .solvers.diffrax import DiffraxSolver
+from .solvers.gradient import _prepare_gradient
 from .solvers.native import NativeSolver
 from .utils.history import extract_history_window
 
@@ -134,70 +135,6 @@ def _blocked_scan(runner, state0, scan_inputs, n_steps, block_size):
         lambda a, b: jnp.concatenate([a, b], axis=0), outs_main_flat, outs_tail
     )
     return state_final, outs
-
-
-def _block_scan(op, state0, scan_inputs, n_steps, block_size):
-    """Run ``op`` over ``scan_inputs`` as an outer-checkpointed nested scan.
-
-    The leading axis of every leaf in ``scan_inputs`` is split into
-    ``(n_blocks, block_size)``; an outer ``jax.lax.scan`` runs over blocks
-    with each block wrapped in ``jax.checkpoint``, and an inner
-    ``jax.lax.scan`` runs the ``block_size`` steps inside a block. When
-    ``n_steps`` is not a multiple of ``block_size`` the remainder runs through
-    a checkpointed tail scan; the tail length is fixed at trace time and is at
-    most ``block_size - 1``.
-
-    Output of the scanned computation is stitched back to leading shape
-    ``(n_steps, ...)`` so the result is indistinguishable from a single
-    ``jax.lax.scan(op, state0, scan_inputs)`` call to downstream code.
-    """
-    # One checkpointed inner scan serves both the main blocks and the tail, so
-    # every block's activation tape is rematerialized on the backward pass
-    # rather than held live across the whole rollout; only block-boundary
-    # carries are retained. Wrapping the tail too keeps peak memory for
-    # non-divisor block sizes from spiking above the no-checkpoint baseline.
-    block = jax.checkpoint(
-        lambda state, block_inputs: jax.lax.scan(op, state, block_inputs)
-    )
-    return _blocked_scan(
-        lambda state, block_inputs, block_len: block(state, block_inputs),
-        state0,
-        scan_inputs,
-        n_steps,
-        block_size,
-    )
-
-
-def _truncated_scan(op, state0, scan_inputs, n_steps, window_size, block_size):
-    """Run ``op`` over ``scan_inputs`` as a windowed scan with truncated BPTT.
-
-    The leading axis of every leaf in ``scan_inputs`` is split into
-    ``(n_windows, window_size)``; an outer ``jax.lax.scan`` runs over windows
-    and the carry gradient is severed with ``jax.lax.stop_gradient`` at the
-    entry to each window, so credit is assigned only within a window
-    (truncated backpropagation through time). Within a window the steps run as
-    a plain inner ``jax.lax.scan`` when ``block_size`` is None, or as a
-    ``_block_scan`` over ``block_size`` blocks when it is set (the memory
-    granularity nests inside the gradient window). When ``n_steps`` is not a
-    multiple of ``window_size`` the remainder runs as a final shorter window
-    with the same carry severing and inner runner.
-
-    The forward computation is identical to a single ``jax.lax.scan(op, ...)``
-    (``stop_gradient`` is the identity on the forward); only the backward pass
-    is truncated. Output is stitched back to leading shape ``(n_steps, ...)`` so
-    the result is indistinguishable from the untruncated scan to downstream code.
-    """
-
-    def run_window(state, window_inputs, window_len):
-        # Sever cross-window credit: the window sees a detached start state, so
-        # gradient flows within the window (and to op's closed-over parameters)
-        # but not back to prior windows. Forward value is unchanged.
-        state = jax.lax.stop_gradient(state)
-        if block_size is None:
-            return jax.lax.scan(op, state, window_inputs)
-        return _block_scan(op, state, window_inputs, window_len, block_size)
-
-    return _blocked_scan(run_window, state0, scan_inputs, n_steps, window_size)
 
 
 def _split_voi(dynamics):
@@ -323,74 +260,60 @@ def _native_output_sample(
     return jax.eval_shape(output)
 
 
-def _composed_scan(
-    block_step, carry0, scan_inputs, n_steps, block_size, window_size=None
+def _run_chunks(
+    op,
+    state0,
+    scan_inputs,
+    n_steps,
+    window_size,
+    block_size,
+    *,
+    integrate=jax.lax.scan,
+    noise_gen=None,
+    transform=None,
+    initial=None,
 ):
-    """Run a block-wise scan with a pluggable per-block ``block_step``.
+    """Compose window cuts, checkpointed blocks and optional output processing.
 
-    ``block_step(carry, block_inputs) -> (carry, outs)`` owns the per-block work
-    (inner step scan, optional noise generation, stack-or-fold of the output);
-    it carries whatever state it needs (e.g. ``(state, acc)`` or
-    ``(state, counter)``). This helper owns only the composition: blocks of
-    ``block_size`` via ``_blocked_scan``, and, when ``window_size`` is set
-    (truncated BPTT), an outer window scan that severs the whole carry with
-    ``jax.lax.stop_gradient`` at each window entry and nests the blocks inside.
-    Returns ``(final_carry, outs)``; ``outs`` is the stitched trajectory for a
-    stacking ``block_step`` and ``None`` for a folding one.
+    An integration interval owns only the simulation state. Noise ordinals and
+    observation state cross block boundaries alongside it. Only a gradient
+    window cuts the full carry. A transform returns its next state and the
+    chunk to emit (None for a legacy reducer).
     """
 
-    def run_blocks(carry, inputs, length):
-        return _blocked_scan(
-            lambda c, b, _len: block_step(c, b), carry, inputs, length, block_size
-        )
+    def chunk(carry, inputs, _length):
+        state, acc, counter = carry
+        if noise_gen is not None:
+            inputs = (inputs, noise_gen(counter, inputs.shape[0]))
+            counter = counter + 1
+        state, outputs = integrate(op, state, inputs)
+        if transform is not None:
+            acc, outputs = transform(acc, outputs)
+        return (state, acc, counter), outputs
 
-    if window_size is None:
-        return run_blocks(carry0, scan_inputs, n_steps)
+    # Empty observations still need one update to produce typed empty arrays.
+    carry = (state0, initial, jnp.int32(0) if noise_gen is not None else None)
+    if n_steps == 0:
+        final, outputs = chunk(carry, scan_inputs, 0)
+    else:
+        # A plain gradient window has no checkpointing overhead.
+        if block_size is not None or transform is not None:
+            chunk = jax.checkpoint(chunk, static_argnums=(2,))
 
-    def run_window(carry, window_inputs, window_len):
-        # Sever cross-window credit on the whole carry: the window contributes
-        # its local d(.)/d(theta) with the window-start carry detached. Forward
-        # value is unchanged (stop_gradient is the identity on the forward).
-        carry = jax.lax.stop_gradient(carry)
-        return run_blocks(carry, window_inputs, window_len)
+        def interval(carry, xs, length):
+            if window_size is not None:
+                carry = jax.lax.stop_gradient(carry)
+            if block_size is None:
+                return chunk(carry, xs, length)
+            return _blocked_scan(chunk, carry, xs, length, block_size)
 
-    return _blocked_scan(run_window, carry0, scan_inputs, n_steps, window_size)
-
-
-def _observation_block(
-    op, prepared, monitor_params, input_sample=None, monitor_name=None, noise_gen=None
-):
-    """Build the checkpointed integrate-then-observe operation for one block."""
-    if noise_gen is not None:
-
-        @jax.checkpoint
-        def step(carry, time_chunk):
-            simulation_state, observation_state, counter = carry
-            noise = noise_gen(counter, time_chunk.shape[0])
-            simulation_state, raw_block = jax.lax.scan(
-                op, simulation_state, (time_chunk, noise)
+        if window_size is None:
+            final, outputs = interval(carry, scan_inputs, n_steps)
+        else:
+            final, outputs = _blocked_scan(
+                interval, carry, scan_inputs, n_steps, window_size
             )
-            if input_sample is not None:
-                validate_observation_input(monitor_name, input_sample, raw_block)
-            observation_state, chunk = prepared.update(
-                observation_state, raw_block, monitor_params
-            )
-            return (simulation_state, observation_state, counter + 1), chunk
-
-        return step
-
-    @jax.checkpoint
-    def step(carry, block_inputs):
-        simulation_state, observation_state = carry
-        simulation_state, raw_block = jax.lax.scan(op, simulation_state, block_inputs)
-        if input_sample is not None:
-            validate_observation_input(monitor_name, input_sample, raw_block)
-        observation_state, chunk = prepared.update(
-            observation_state, raw_block, monitor_params
-        )
-        return (simulation_state, observation_state), chunk
-
-    return step
+    return final[0], final[1], outputs
 
 
 def _run_observed_scan(
@@ -406,6 +329,7 @@ def _run_observed_scan(
     *,
     window_size=None,
     noise_gen=None,
+    integrate=jax.lax.scan,
 ):
     """Integrate and transform raw output inside each execution block."""
     if input_sample is not None:
@@ -416,111 +340,25 @@ def _run_observed_scan(
             input_sample,
             _observation_execution_lengths(n_steps, solver.block_size, window_size),
         )
-    block_step = _observation_block(
-        op, prepared, monitor_params, input_sample, monitor_name, noise_gen
+
+    def observe(state, block):
+        if input_sample is not None:
+            validate_observation_input(monitor_name, input_sample, block)
+        return prepared.update(state, block, monitor_params)
+
+    final, _, chunks = _run_chunks(
+        op,
+        state0,
+        scan_inputs,
+        n_steps,
+        window_size,
+        solver.block_size,
+        integrate=integrate,
+        noise_gen=noise_gen,
+        transform=observe,
+        initial=prepared.init(monitor_params),
     )
-    observation_state0 = prepared.init(monitor_params)
-    carry0 = (
-        (state0, observation_state0, jnp.array(0))
-        if noise_gen is not None
-        else (state0, observation_state0)
-    )
-
-    # A zero-step solve still executes the statically shaped observation update
-    # once so callers receive an empty array rather than the ``None`` sentinel
-    # used internally by _blocked_scan when it has no blocks to visit.
-    if n_steps == 0:
-        final_carry, chunks = block_step(carry0, scan_inputs)
-    elif solver.block_size is not None:
-        final_carry, chunks = _composed_scan(
-            block_step,
-            carry0,
-            scan_inputs,
-            n_steps,
-            solver.block_size,
-            window_size,
-        )
-    elif window_size is not None:
-
-        def run_window(carry, window_inputs, _window_len):
-            carry = jax.lax.stop_gradient(carry)
-            return block_step(carry, window_inputs)
-
-        final_carry, chunks = _blocked_scan(
-            run_window,
-            carry0,
-            scan_inputs,
-            n_steps,
-            window_size,
-        )
-    else:
-        final_carry, chunks = block_step(carry0, scan_inputs)
-
-    simulation_state = final_carry[0]
-    return simulation_state, chunks
-
-
-def _fold_block(op, update):
-    """Folding block step (carry ``(state, acc)``), presampled/no-noise path.
-
-    Runs the block's steps through an inner ``jax.lax.scan(op, ...)`` to a
-    stacked ``[block_len, ...]`` output and folds it into ``acc`` at block
-    granularity (one batched ``update`` per block, not per step). The whole
-    block, including the ``update``, is ``jax.checkpoint``-wrapped so it is
-    rematerialized on the backward pass; only the block-boundary ``(state, acc)``
-    is retained. Emits ``None`` (no trajectory stacked).
-    """
-
-    @jax.checkpoint
-    def step(carry, block_inputs):
-        state, acc = carry
-        state, block_out = jax.lax.scan(op, state, block_inputs)
-        return (state, update(acc, block_out)), None
-
-    return step
-
-
-def _stream_block(op, noise_gen):
-    """Streaming stacking block step (carry ``(state, counter)``).
-
-    Generates this block's noise from the absolute block ordinal ``counter``
-    (``noise_gen(counter, block_len)``), threads ``(time_chunk, noise)`` into the
-    inner step scan, and stacks the block output. ``counter`` increments per
-    block so the noise is a pure function of ``(key, absolute_block_idx)``,
-    independent of how truncation windows tile the rollout. ``jax.checkpoint``
-    wraps the block so the draw is *regenerated*, not stored, on the backward
-    pass (the streaming memory win).
-    """
-
-    @jax.checkpoint
-    def step(carry, time_chunk):
-        state, counter = carry
-        noise = noise_gen(counter, time_chunk.shape[0])
-        state, out = jax.lax.scan(op, state, (time_chunk, noise))
-        return (state, counter + 1), out
-
-    return step
-
-
-def _stream_fold_block(op, update, noise_gen):
-    """Streaming folding block step (carry ``(state, acc, counter)``).
-
-    Combines per-block streaming noise (as in ``_stream_block``) with the
-    block-level fold of ``_fold_block``: generates the block noise from
-    ``counter``, runs the inner step scan over ``(time_chunk, noise)``, folds the
-    block output into ``acc``, and increments ``counter``. ``jax.checkpoint``
-    rematerializes the whole block (noise draw + inner scan + update) on the
-    backward pass. Emits ``None``.
-    """
-
-    @jax.checkpoint
-    def step(carry, time_chunk):
-        state, acc, counter = carry
-        noise = noise_gen(counter, time_chunk.shape[0])
-        state, block_out = jax.lax.scan(op, state, (time_chunk, noise))
-        return (state, update(acc, block_out), counter + 1), None
-
-    return step
+    return final, chunks
 
 
 def _snap_window(window, block_size):
@@ -652,72 +490,49 @@ def _reduce_fold(reduce, variable_names, n_nodes, n_steps):
     return (init(template, n_steps), update)
 
 
-def run_scan(op, state0, scan_inputs, n_steps, solver, fold=None, noise_gen=None):
-    """Run the integration scan, dispatching on the solver's gradient/memory knobs.
+def run_scan(
+    op,
+    state0,
+    scan_inputs,
+    n_steps,
+    solver,
+    fold=None,
+    noise_gen=None,
+    *,
+    integrate=jax.lax.scan,
+):
+    """Integrate directly or checkpoint blocks with optional streaming noise.
 
-    The single seam where scan-level features live. Independent, nullable knobs
-    select the path:
-
-    - ``noise_gen`` (streaming noise): ``noise_gen(block_idx, block_len)`` or
-      None. Set only when ``block_size`` is set and the network has noise with no
-      injected tensor; the per-block noise is generated in-scan from the absolute
-      block ordinal, so ``scan_inputs`` carries only the time signal (no noise
-      leaf) and the block step combines them.
-    - ``fold`` (the reduce output handler): ``(acc0, update)`` or None. When set
-      with ``block_size``, the trajectory is folded block-wise into ``acc`` and
-      the final carry exposes ``acc`` at index 1; the caller reads it and applies
-      ``finalize``. Requires ``block_size``; with ``block_size=None`` the caller
-      folds the stacked trajectory once instead (the degenerate single-block /
-      post-hoc case).
-    - ``grad_horizon`` (gradient horizon): if set, run a windowed scan that
-      severs the carry gradient every ``W`` steps. Snapped to a multiple of
-      ``block_size`` when both are set so window and block boundaries align.
-    - ``block_size`` (block granularity): with no truncation, None is the
-      plain single ``jax.lax.scan`` (the monolithic default, no-regression path)
-      and an int is the outer block scan that trades recompute for backward
-      memory and (with ``noise_gen``) streams the per-block noise.
-
-    ``op`` consumes its per-step driving signals (time, and for SDEs the noise
-    slice) from its block inputs and is agnostic to how they were produced.
+    Window boundaries cut the whole carry, including monitor state.
+    Only blocked reducers fold here. The caller handles post-hoc reduction.
     """
     block_size = solver.block_size
     window = solver.grad_horizon
+    if block_size is None and window is None:
+        return integrate(op, state0, scan_inputs)
     if window is not None and block_size is not None:
         window = _snap_window(window, block_size)
 
-    # Streaming and/or fold both ride on the block scan, which requires
-    # block_size. The block step encapsulates the streaming-vs-presampled and
-    # stack-vs-fold choices; _composed_scan owns the window/block composition.
-    if block_size is not None and (fold is not None or noise_gen is not None):
-        if fold is not None:
-            acc0, update = fold
-            if noise_gen is not None:
-                block_step = _stream_fold_block(op, update, noise_gen)
-                carry0 = (state0, acc0, jnp.array(0))
-            else:
-                block_step = _fold_block(op, update)
-                carry0 = (state0, acc0)
-            return _composed_scan(
-                block_step, carry0, scan_inputs, n_steps, block_size, window
-            )
-        # streaming stack: unwrap the (state, counter) carry to the bare state.
-        block_step = _stream_block(op, noise_gen)
-        (state, _counter), outs = _composed_scan(
-            block_step,
-            (state0, jnp.array(0)),
-            scan_inputs,
-            n_steps,
-            block_size,
-            window,
-        )
-        return state, outs
+    initial = transform = None
+    if fold is not None and block_size is not None:
+        initial, update = fold
 
-    # Non-streaming, non-fold paths (presampled noise or none).
-    if window is not None:
-        return _truncated_scan(op, state0, scan_inputs, n_steps, window, block_size)
-    if block_size is None:
-        return jax.lax.scan(op, state0, scan_inputs)
-    return _block_scan(op, state0, scan_inputs, n_steps, block_size)
+        def transform(acc, block):
+            return update(acc, block), None
+
+    state, acc, outputs = _run_chunks(
+        op,
+        state0,
+        scan_inputs,
+        n_steps,
+        window,
+        block_size,
+        integrate=integrate,
+        noise_gen=noise_gen,
+        transform=transform,
+        initial=initial,
+    )
+    return ((state, acc) if transform is not None else state), outputs
 
 
 def _make_diffusion_matrix_fn(diffusion_fn, state_indices, n_states, n_nodes):
@@ -1953,6 +1768,7 @@ def prepare(
             n_nodes=network.n_nodes,
         )
 
+    _, _f.gradient = _prepare_gradient(solver, heterogeneous_delays=has_delays)
     return _f, config
 
 
@@ -2098,7 +1914,7 @@ def prepare(
     )
 
     def compute_all_couplings(
-        t, network_state, coupling_state_dict, config, coupling_data_dict
+        t, network_state, coupling_state_dict, config, coupling_data_dict, injected=None
     ):
         """Pre-compiled closure for coupling computation.
 
@@ -2107,6 +1923,8 @@ def prepare(
         Args:
             config: Config containing coupling parameters to use
             coupling_data_dict: Per-coupling data (enriched by precompute if applicable)
+            injected: Optional per-stage functions for couplings managed by
+                the caller. Each function receives the current dynamics state.
         """
         coupling_inputs = Bunch()
 
@@ -2115,6 +1933,8 @@ def prepare(
                 # Missing coupling - use zeros
                 n_dims = network.dynamics.COUPLING_INPUTS[name]
                 coupling_inputs[name] = jnp.zeros((n_dims, n_nodes))
+            elif injected is not None and name in injected:
+                coupling_inputs[name] = injected[name](network_state)
             else:
                 # Compute coupling using enriched data and graph
                 data = coupling_data_dict[name]
@@ -2140,15 +1960,17 @@ def prepare(
     ]
 
     def update_all_coupling_states(
-        coupling_state_dict, new_network_state, coupling_data_dict
+        coupling_state_dict, new_network_state, coupling_data_dict, skip=()
     ):
         """Pre-compiled closure for coupling state updates.
 
-        Avoids method calls and dict iterations in scan loop.
+        The caller owns the state of any coupling named in ``skip``.
         """
         new_states = Bunch()
 
         for name, coupling, _ in update_list:
+            if name in skip:
+                continue
             data = coupling_data_dict[name]
             new_states[name] = coupling.update_state(
                 data,
@@ -2314,6 +2136,10 @@ def prepare(
         )
         config.monitor = _snapshot(prepared_observation.params)
 
+    execute, gradient_choice = _prepare_gradient(
+        solver, network, n_steps=n_steps, reduce=reduce
+    )
+
     def _f(config):
         """Pure integration function."""
         state0 = config.initial_state.copy()
@@ -2371,12 +2197,14 @@ def prepare(
         else:
             noise_samples_all = None
 
-        def op(state, inputs):
+        def op(state, inputs, injected=None):
             """Single integration step.
 
             Args:
                 state: Bunch(dynamics=network_state, coupling=coupling_state_dict, external=external_state_dict)
                 inputs: (t, noise_slice) for SDE or just t for ODE
+                injected: Optional per-stage functions. The caller handles
+                    state updates for these couplings.
 
             Returns:
                 (next_state, output) tuple for scan
@@ -2398,7 +2226,7 @@ def prepare(
             # stage's (time, state); see NativeSolver for the order trade-off.
             if not recompute_coupling_per_stage:
                 frozen_coupling_inputs = compute_all_couplings(
-                    t, state.dynamics, state.coupling, config, enriched
+                    t, state.dynamics, state.coupling, config, enriched, injected
                 )
 
             # Inline dynamics wrapper to avoid extra function creation.
@@ -2407,7 +2235,12 @@ def prepare(
             def wrapped_dynamics(t_inner, network_state, params_dynamics):
                 if recompute_coupling_per_stage:
                     coupling_inputs = compute_all_couplings(
-                        t_inner, network_state, state.coupling, config, enriched
+                        t_inner,
+                        network_state,
+                        state.coupling,
+                        config,
+                        enriched,
+                        injected,
                     )
                 else:
                     coupling_inputs = frozen_coupling_inputs
@@ -2448,7 +2281,10 @@ def prepare(
 
             # Use pre-compiled closure for coupling state updates
             next_coupling_state_dict = update_all_coupling_states(
-                state.coupling, next_dynamics_state, enriched
+                state.coupling,
+                next_dynamics_state,
+                enriched,
+                skip=tuple(injected) if injected is not None else (),
             )
 
             # Use pre-compiled closure for external state updates
@@ -2485,45 +2321,54 @@ def prepare(
         else:
             scan_inputs = (time_steps, noise_samples_all)
 
-        # Temporal observations integrate and transform within the same
-        # checkpointed block. Raw output and the temporary reducer API retain
-        # their established run_scan path.
-        if prepared_observation is not None:
-            _final_state, res = _run_observed_scan(
+        def run(state, integrate=jax.lax.scan):
+            if prepared_observation is not None:
+                _final_state, res = _run_observed_scan(
+                    op,
+                    state,
+                    scan_inputs,
+                    n_steps,
+                    solver,
+                    prepared_observation,
+                    config.monitor,
+                    observation_sample,
+                    type(observe).__name__,
+                    window_size=observation_window,
+                    noise_gen=noise_gen,
+                    integrate=integrate,
+                )
+                return _wrap_observation_result(res, t0, prepared_observation)
+
+            fold = _reduce_fold(reduce, variable_names, n_nodes, n_steps)
+            final_carry, res = run_scan(
                 op,
-                state0,
+                state,
                 scan_inputs,
                 n_steps,
                 solver,
-                prepared_observation,
-                config.monitor,
-                observation_sample,
-                type(observe).__name__,
-                window_size=observation_window,
+                fold=fold,
                 noise_gen=noise_gen,
+                integrate=integrate,
             )
-            return _wrap_observation_result(res, t0, prepared_observation)
 
-        fold = _reduce_fold(reduce, variable_names, n_nodes, n_steps)
-        final_carry, res = run_scan(
-            op, state0, scan_inputs, n_steps, solver, fold=fold, noise_gen=noise_gen
-        )
+            # With a reducer, return the finalized aggregate rather than a
+            # trajectory. Blocked: acc is threaded in the (state, acc) carry.
+            # Monolithic (block_size=None): fold the stacked trajectory once (the
+            # degenerate single-block / post-hoc case, no memory win).
+            if reduce is not None:
+                _init, update, finalize = reduce
+                if solver.block_size is None:
+                    acc = update(fold[0], res)
+                else:
+                    acc = final_carry[1]
+                return finalize(acc)
 
-        # With a reducer, return the finalized aggregate rather than a
-        # trajectory. Blocked: acc is threaded in the (state, acc) carry.
-        # Monolithic (block_size=None): fold the stacked trajectory once (the
-        # degenerate single-block / post-hoc case, no memory win).
-        if reduce is not None:
-            _init, update, finalize = reduce
-            if solver.block_size is None:
-                acc = update(fold[0], res)
-            else:
-                acc = final_carry[1]
-            return finalize(acc)
+            # Wrap result for consistency
+            return wrap_native_result(res, t0, t1, dt, variable_names=variable_names)
 
-        # Wrap result for consistency
-        return wrap_native_result(res, t0, t1, dt, variable_names=variable_names)
+        return execute(state0, config, enriched, run)
 
+    _f.gradient = gradient_choice
     return _f, config
 
 
@@ -3204,6 +3049,7 @@ def prepare(
             return finalize(acc)
         return wrap_native_result(res, t0, t1, dt, variable_names=variable_names)
 
+    _, _f.gradient = _prepare_gradient(solver)
     return _f, config
 
 

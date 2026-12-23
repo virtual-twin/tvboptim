@@ -137,36 +137,15 @@ Delays are only meaningful for non-zero connections. The delay matrix shares the
 
 # Sparse Graphs
 
-For very large networks with extremely high sparsity (< 1% density), sparse storage can reduce memory usage. TVB-Optim uses JAX's [BCOO (Batched COO) format](https://jax.readthedocs.io/en/latest/jax.experimental.sparse.html) for sparse graphs. Such high sparsity is typical in surface-based simulations with tens of thousands of vertices.
+Sparse graphs store only existing connections in JAX's [BCOO (Batched COO) format](https://jax.readthedocs.io/en/latest/jax.experimental.sparse.html). Coupling work then scales with the number of stored connections rather than with all region pairs. Whether that is faster depends on density, delays, network size and device:
 
-::: {.callout-warning}
-## JAX Sparse Support is Experimental
-
-JAX's sparse matrix support is still experimental and has important performance characteristics:
-
-- **Limited CPU performance**: On CPU, JAX sparse operations are significantly slower than scipy's optimized implementations
-- **GPU advantage**: On GPU, sparse operations can perform better than dense for very sparse matrices
-- **Sparsity requirement**: Performance benefits typically only appear for extremely sparse matrices (< 1% density)
-- **Limited operations**: Not all JAX operations support sparse arrays
-
-For typical parcellated brain networks (50-500 regions with 30-90% density), **dense graphs are strongly recommended**.
-:::
+- Without delays, dense coupling is one matrix product. For parcellated connectomes this is hard to beat.
+- With delays, each connection needs its own history lookup. Sparse storage can then pay off at moderate density, also on CPU.
+- Very large networks, such as surface meshes with tens of thousands of vertices, need sparse storage to fit in memory.
 
 ## When to Use Sparse Graphs
 
-Use `SparseGraph` when:
-
-- Very large networks (> 10,000 nodes) with extreme sparsity (< 1% density)
-- Surface-based simulations with vertex-level connectivity
-- Running on GPU with memory constraints
-- Storage/serialization size is critical
-
-Use `DenseGraph` when:
-
-- Parcellated brain networks (< 1,000 regions)
-- Density > 10%
-- Running on CPU
-- Performance is priority
+Dense graphs are a good default for parcellated connectomes. Try `SparseGraph` or `SparseDelayGraph` when most region pairs are unconnected, especially with delayed coupling, and [time both](performance.qmd#timing) on your device. Use sparse storage for surface-based simulations and other networks too large for a dense matrix.
 
 ## Creating Sparse Graphs
 

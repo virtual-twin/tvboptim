@@ -732,7 +732,7 @@ class TestSolveHelpers(unittest.TestCase):
 
 
 class TestTruncatedScan(unittest.TestCase):
-    """Verify the truncated-BPTT windowed scan (`_truncated_scan`).
+    """Verify the truncated-BPTT windowed scan (`_run_chunks`).
 
     Forward must stay bit-exact to a plain single scan (``stop_gradient`` is the
     identity on the forward); the backward must (a) match an independent
@@ -767,9 +767,9 @@ class TestTruncatedScan(unittest.TestCase):
         return jnp.sum(ys)
 
     def _trunc(self, a, window, block_size):
-        from tvboptim.experimental.network_dynamics.solve import _truncated_scan
+        from tvboptim.experimental.network_dynamics.solve import _run_chunks
 
-        _, ys = _truncated_scan(
+        _, _, ys = _run_chunks(
             self._make_op(a), self.C0, self._xs(), self.N, window, block_size
         )
         return jnp.sum(ys)
@@ -778,7 +778,7 @@ class TestTruncatedScan(unittest.TestCase):
         # Independent reference: an unrolled Python loop over windows that
         # severs the carry gradient at each window entry, exactly the truncated
         # estimator. No reshape/tail machinery, so it cannot share a bug with
-        # `_truncated_scan`.
+        # `_run_chunks`.
         op = self._make_op(a)
         xs = self._xs()
         c = self.C0

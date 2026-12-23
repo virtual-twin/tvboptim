@@ -1001,7 +1001,10 @@ class DelayedCoupling(PrePostCoupling):
     4. Apply post() transformation
     5. Update history buffer
 
-    Users typically only need to override pre() and/or post() methods.
+    Customize the message using the public pre/post transforms and their
+    declarations. Per-source history storage and the delay adjoint rely on
+    the standard read, reduction and write operations. Replacing these
+    operations or their private helpers opts out of both optimizations.
 
     Parameters
     ----------
@@ -1018,8 +1021,9 @@ class DelayedCoupling(PrePostCoupling):
           per-step cost scales with ``T``, and its gradient pays the same shift
           again. Can win for small dense networks with short buffers; it pays
           for every extra buffer row a ``max_delay_bound`` adds. Memory: O(T).
-        - "preallocated": Pre-allocates the full trajectory. Best forward-pass
-          performance but a larger gradient tape. Memory: O(T + simulation_steps).
+        - "preallocated": Reserves the full trajectory, which can speed up
+          forward simulations. Keep the initial ``write_idx`` set by ``prepare``.
+          Memory: O(T + simulation_steps).
     warn_on_delay_clamp : bool, default False
         Read indices are recomputed from ``graph.delays`` on every forward pass
         (in ``precompute()``) and clamped into the history buffer sized at
@@ -1360,15 +1364,11 @@ class DelayedCoupling(PrePostCoupling):
             k = jnp.floor(d_real).astype(jnp.int32)
             coupling_data.delay_frac = d_real - k
 
+            coupling_data.delay_steps = k
             if self.buffer_strategy == "roll":
                 # Interpolation extends the rolling history by one older row.
                 coupling_data.delay_indices = (max_delay_steps + 1) - k
                 coupling_data.delay_indices_hi = coupling_data.delay_indices - 1
-            else:  # circular, preallocated: index resolution needs write_idx,
-                # which lives in coupling_state (scan carry), not available
-                # here -- deferred to compute(), same split as the
-                # non-interpolating path below.
-                coupling_data.delay_steps = k
 
             return coupling_data
 
@@ -1384,10 +1384,9 @@ class DelayedCoupling(PrePostCoupling):
 
         delay_steps = jnp.clip(delay_steps_raw, 0, max_delay_steps)
 
+        coupling_data.delay_steps = delay_steps
         if self.buffer_strategy == "roll":
             coupling_data.delay_indices = max_delay_steps - delay_steps
-        else:  # circular, preallocated
-            coupling_data.delay_steps = delay_steps
 
         return coupling_data
 
@@ -1437,6 +1436,18 @@ class DelayedCoupling(PrePostCoupling):
         """Transport delayed canonical signals from a prepared route history."""
         from ..graph.sparse import SparseGraph
 
+        mode = self._pre_mode(params, isinstance(graph, SparseGraph))
+        summed = self._reduce_history(
+            local_states, coupling_data, coupling_state, params, graph, mode
+        )
+        return self._post_summed(summed, local_states, params, mode)
+
+    def _reduce_history(
+        self, local_states, coupling_data, coupling_state, params, graph, mode
+    ):
+        """Gather and sum delayed messages before target-local processing."""
+        from ..graph.sparse import SparseGraph
+
         sparse = isinstance(graph, SparseGraph)
         endpoints = _sparse_endpoints(coupling_data, graph) if sparse else None
         source = endpoints[1] if sparse else jnp.arange(graph.weights.shape[1])
@@ -1447,28 +1458,49 @@ class DelayedCoupling(PrePostCoupling):
             source,
             interpolate=self._interpolating,
         )
-        mode = self._pre_mode(params, sparse)
         if coupling_data.get("stores_messages", False):
             messages = incoming
         else:
             messages = self._edge_messages(
                 incoming, local_states, params, coupling_data, endpoints, mode
             )
-        summed = _sum_edge_messages(
+        return _sum_edge_messages(
             messages, graph, coupling_data.get("_source_mask"), endpoints
         )
-        return self._post_summed(summed, local_states, params, mode)
 
     @classmethod
     def _uses_standard_history(cls) -> bool:
         """Custom readers or writers may require raw states in the buffer."""
-        return (
-            cls.compute is DelayedCoupling.compute
-            and cls._compute_from_history is DelayedCoupling._compute_from_history
-            and cls.update_state is DelayedCoupling.update_state
-            and cls._update_history_from_signal
-            is DelayedCoupling._update_history_from_signal
+        return all(
+            getattr(cls, name) is getattr(DelayedCoupling, name)
+            for name in (
+                "compute",
+                "_compute_from_history",
+                "_reduce_history",
+                "_pre_mode",
+                "_edge_messages",
+                "_source_messages",
+                "_post_summed",
+                "_message_reads",
+                "_store_messages",
+                "update_state",
+                "_transmitted",
+                "_update_history_from_signal",
+            )
         )
+
+    def _message_reads(self, data, state, params, graph, n_steps):
+        """Mask raw rows for per-source evaluation, or return None for edge transforms."""
+        from ..graph.sparse import SparseGraph
+
+        sparse = isinstance(graph, SparseGraph)
+        if self._interpolating or self._pre_mode(params, sparse) == "edge":
+            return None
+        if sparse:
+            _, source, _ = _sparse_endpoints(data, graph)
+        else:
+            source = jnp.arange(graph.weights.shape[1])
+        return message_reads(state, data.delay_steps, source, n_steps)
 
     def _store_messages(
         self,
@@ -1488,32 +1520,23 @@ class DelayedCoupling(PrePostCoupling):
         would cut parameter gradients through stored messages and could send
         a zero cotangent through a singular derivative on a cross-window read.
         """
-        from ..graph.sparse import SparseGraph
-
-        sparse = isinstance(graph, SparseGraph)
         if (
             truncated
-            or self._interpolating
             or self.buffer_strategy == "preallocated"
             or not self._uses_standard_history()
-            or self._pre_mode(params, sparse) == "edge"
         ):
+            return coupling_data, coupling_state
+
+        reads = self._message_reads(
+            coupling_data, coupling_state, params, graph, n_steps
+        )
+        if reads is None:
             return coupling_data, coupling_state
 
         data = Bunch(coupling_data)
         data.stores_messages = True
         data.message_params = params
-        if self.buffer_strategy == "roll":
-            delays = data.max_delay_steps - data.delay_indices
-        else:
-            delays = data.delay_steps
-        if sparse:
-            _, source, _ = _sparse_endpoints(data, graph)
-        else:
-            source = jnp.arange(graph.weights.shape[1])
-        read, data.last_read_row = message_reads(
-            coupling_state, delays, source, n_steps
-        )
+        read, data.last_read_row = reads
         state = Bunch(coupling_state)
         state.history = jax.vmap(self._source_messages, in_axes=(0, None, 0))(
             coupling_state.history, params, read
@@ -1534,18 +1557,19 @@ class DelayedCoupling(PrePostCoupling):
         Returns:
             New Bunch with updated history buffer (and write_idx for non-roll)
         """
-        signal = new_state[coupling_data.incoming_indices]
-        stored = coupling_data.get("stores_messages", False)
-        if stored:
-            read = coupling_state.next_row <= coupling_data.last_read_row
-            signal = self._source_messages(signal, coupling_data.message_params, read)
-
-        updated = self._update_history_from_signal(
-            coupling_data, coupling_state, signal
+        signal = self._transmitted(
+            coupling_data, new_state, coupling_state.get("next_row")
         )
-        if stored:
-            updated.next_row = coupling_state.next_row + 1
-        return updated
+        return self._update_history_from_signal(coupling_data, coupling_state, signal)
+
+    def _transmitted(self, data, new_state, row):
+        """Compute the row written after an accepted step."""
+        signal = new_state[data.incoming_indices]
+        if data.get("stores_messages", False):
+            return self._source_messages(
+                signal, data.message_params, row <= data.last_read_row
+            )
+        return signal
 
     def _update_history_from_signal(
         self,
@@ -1554,9 +1578,12 @@ class DelayedCoupling(PrePostCoupling):
         transmitted: jnp.ndarray,
     ) -> Bunch:
         """Advance a delayed buffer with one accepted canonical signal."""
-        return write_history(
+        updated = write_history(
             self.buffer_strategy, coupling_data, coupling_state, transmitted
         )
+        if coupling_data.get("stores_messages", False):
+            updated.next_row = coupling_state.next_row + 1
+        return updated
 
     def _build_network_form(self, pre_form: str, post_form: str) -> str:
         """Build network form for delayed coupling.

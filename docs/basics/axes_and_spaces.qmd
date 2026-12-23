@@ -832,7 +832,7 @@ Use `chunk_size=max_steps` when calling `OptaxOptimizer.run` inside
 
 ## Performance Comparison
 
-For inexpensive models, JIT compilation and dispatch can cost more than parallel execution saves. The crossover depends on model complexity and problem size.
+For inexpensive models, JIT compilation and dispatch can cost more than parallel execution saves. The crossover depends on model complexity and problem size. For choosing `n_pmap` and `n_vmap` on CPU and GPU, see the [performance guide](../network_dynamics/performance.qmd#batching).
 
 ```{python}
 import time

@@ -222,7 +222,7 @@ A custom coupling whose `pre()` combines states sets `N_OUTPUT_STATES` to the nu
 A coupling author can describe the transformation without knowing how a gradient method works. For standard couplings, define `pre()` on incoming messages and `post()` on the weighted sum. The library handles graph layout and history. For a different state transition or transport operation, implement `AbstractCoupling` directly using `prepare()`, `precompute()`, `compute()` and `update_state()`. For example, `SubspaceCoupling` aggregates nodes into regions before applying its inner coupling.
 
 - An instantaneous source-only transformation can run once per source. Dense graphs reduce with `messages @ weights.T`. Sparse graphs gather the transformed values at stored edges and reduce by target.
-- Delays require a history lookup per connection. The lookup can retrieve either raw states or transformed messages.
+- Delays require a history lookup per connection. The lookup can retrieve either raw states or transformed messages. See [Delay history and gradients](../advanced/buffer_strategies.qmd) for how the history is stored and differentiated.
 - Target-dependent transformations normally run per connection, with an exception for the separable case below. Declared `EDGE_PARAMS` always require aligned edge messages.
 
 Only the parameters read by `pre()` affect this choice. Declare them with `PRE_PARAMS` to exclude parameters used only by `post()`. When a subclass overrides `pre()` without its own declaration, the library conservatively checks all its parameters.
@@ -590,10 +590,10 @@ Coupling enables inter-region communication in brain networks:
 
 - **Lifecycle**: Three-phase pattern (`prepare` → `compute` → `update_state`) mirrors simulation flow
 - **TVB pattern**: Most couplings use `pre()` → weighted sum → `post()` pattern; typically only `post()` needs implementation
-- **Performance** — Source-only and separable transforms can run per source. Eligible delayed couplings store transformed messages. Edge-dependent transforms run per connection.
+- **Performance**: Source-only and separable transforms can run per source. Eligible delayed couplings store transformed messages. Edge-dependent transforms run per connection.
 - **Delays**: Computed from tract lengths and conduction speed; managed automatically via history buffers with increased computational cost
 - **Multiple couplings**: Named dictionary with automatic zero-filling for missing inputs
 - **Channels**: One output channel per source state for elementwise couplings, `SumLinearCoupling` to sum states, checked against `COUPLING_INPUTS`
-- **Custom couplings** — Override `pre()` or `post()` on standard couplings. Use `AbstractCoupling` for custom state or transport.
+- **Custom couplings**: Override `pre()` or `post()` on standard couplings. Use `AbstractCoupling` for custom state or transport.
 
 Coupling integrates with [Dynamics](dynamics.qmd) through named inputs and with [Graph](graph.qmd) through connectivity structure. Together they define collective network behavior.

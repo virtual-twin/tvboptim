@@ -393,6 +393,8 @@ gaussian_input = GaussianPulseInput(
 - Data interpolation (especially cubic) adds computation but is still JIT-compiled
 - For very long simulations with data inputs, consider your data sampling rate
 
+For general performance settings, see the [performance guide](performance.qmd).
+
 # Summary
 
 The external input system provides:

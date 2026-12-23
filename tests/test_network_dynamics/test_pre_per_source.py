@@ -53,6 +53,8 @@ from tvboptim.experimental.network_dynamics.graph import (
 )
 from tvboptim.experimental.network_dynamics.solvers import Heun
 
+from .trajectory_vjp import trajectory_vjp
+
 N_NODES = 5
 DT = 0.1
 
@@ -107,6 +109,10 @@ DELAYED = [
 ]
 
 
+BUILTINS = [make() for _, _, make in INSTANT] + DELAYED
+SEPARABLE = (KuramotoCoupling, DelayedKuramotoCoupling, DelayedDifferenceCoupling)
+
+
 def _weights():
     rng = np.random.default_rng(0)
     weights = rng.random((N_NODES, N_NODES)) * (rng.random((N_NODES, N_NODES)) < 0.7)
@@ -140,11 +146,11 @@ def _prepared(coupling, dynamics, graph, name):
 
 @pytest.mark.parametrize(
     "coupling",
-    [make() for _, _, make in INSTANT] + DELAYED,
+    BUILTINS,
     ids=[c[0] for c in INSTANT] + [type(c).__name__ for c in DELAYED],
 )
 def test_per_source_rule_follows_declared_flags(coupling):
-    if isinstance(coupling, (KuramotoCoupling, DelayedKuramotoCoupling)):
+    if isinstance(coupling, SEPARABLE):
         expected = "split"
     elif coupling.PRE_USES_LOCAL or coupling.EDGE_PARAMS:
         expected = "edge"
@@ -290,40 +296,14 @@ def test_post_only_parameter_shape_keeps_per_source_path():
 # ---------------------------------------------------------------------------
 
 
-def _float_grads(f, config):
-    """Gradient of a fixed random-weighted loss w.r.t. every float leaf."""
-    paths_leaves, treedef = jax.tree_util.tree_flatten_with_path(config)
-    leaves = [leaf for _, leaf in paths_leaves]
-    is_float = [
-        not jax.tree_util.keystr(p).startswith("['_internal']")
-        and (
-            isinstance(leaf, float)
-            or jnp.issubdtype(getattr(leaf, "dtype", jnp.int32), jnp.floating)
-        )
-        for p, leaf in paths_leaves
-    ]
-    floats = [leaf for leaf, flag in zip(leaves, is_float) if flag]
-
-    def rollout(fl):
-        it = iter(fl)
-        c = treedef.unflatten(
-            [next(it) if flag else x for x, flag in zip(leaves, is_float)]
-        )
-        return f(c).ys
-
-    ys, pullback = jax.vjp(rollout, floats)
-    weights = jnp.asarray(
-        np.random.default_rng(7).normal(size=ys.shape), dtype=ys.dtype
-    )
-    return ys, pullback(weights)[0]
-
-
 def _assert_matches_raw_history(monkeypatch, run):
     (ys_raw, grads_raw), (ys_stored, grads_stored) = _compare_history_paths(
         monkeypatch, run
     )
     np.testing.assert_allclose(ys_stored, ys_raw, rtol=1e-12, atol=1e-14)
-    for actual, expected in zip(grads_stored, grads_raw, strict=True):
+    assert grads_stored.keys() == grads_raw.keys()
+    for key, expected in grads_raw.items():
+        actual = grads_stored[key]
         assert np.all(np.isfinite(actual))
         np.testing.assert_allclose(actual, expected, rtol=1e-10, atol=1e-12)
 
@@ -381,7 +361,7 @@ def test_stored_messages_match_read_time_pre(
         state = config.initial_state.coupling.delayed
         noise = np.random.default_rng(4).normal(scale=0.1, size=state.history.shape)
         state.history = state.history + noise
-        return _float_grads(f, config)
+        return trajectory_vjp(f, config)
 
     _assert_matches_raw_history(monkeypatch, run)
 
@@ -397,7 +377,7 @@ def test_stored_messages_match_read_time_pre(
             ),
             False,
         ),
-        (DelayedDifferenceCoupling(source="x", local="x"), False),
+        (DelayedDifferenceCoupling(source="x", local="x"), True),
         (DelayedKuramotoCoupling(source="theta", local="theta"), True),
         (
             DelayedSigmoidalJansenRit(
@@ -542,14 +522,11 @@ def test_extreme_unread_history_keeps_gradient_finite():
 # Separable target-dependent pre: pre_source / pre_target
 # ---------------------------------------------------------------------------
 
-SEPARABLE = [
-    KuramotoCoupling(source="theta", local="theta"),
-    DelayedKuramotoCoupling(source="theta", local="theta"),
-]
-
 
 @pytest.mark.parametrize(
-    "coupling", SEPARABLE, ids=[type(c).__name__ for c in SEPARABLE]
+    "coupling",
+    [c for c in BUILTINS if isinstance(c, SEPARABLE)],
+    ids=lambda c: type(c).__name__,
 )
 def test_split_equals_pre(coupling):
     """``pre_target(sum_j w_ij pre_source(s_j), x_i) == sum_j w_ij pre(s_j, x_i)``."""
@@ -875,7 +852,7 @@ def test_stored_messages_detach_unread_rows(buffer, monkeypatch):
         history = history.at[:, 0, 0].set(jnp.where(unread, 0.0, 1.5))
         state.coupling.delayed.history = history
         state.dynamics = jnp.full(state.dynamics.shape, 1.0).at[0, 0].set(0.0)
-        return _float_grads(f, config)
+        return trajectory_vjp(f, config)
 
     _assert_matches_raw_history(monkeypatch, run)
 
@@ -943,8 +920,8 @@ def test_truncated_singular_pre_has_finite_gradients(graph_kind, horizon):
     history = jnp.ones(state.coupling.delayed.history.shape)
     state.coupling.delayed.history = history.at[..., 0].set(0.0)
     state.dynamics = jnp.ones(state.dynamics.shape).at[0, 0].set(0.0)
-    _, grads = _float_grads(f, config)
-    assert all(np.all(np.isfinite(g)) for g in grads)
+    _, grads = trajectory_vjp(f, config)
+    assert all(np.all(np.isfinite(g)) for g in grads.values())
 
 
 def _gated_pre(incoming_states, params):
@@ -978,8 +955,8 @@ def test_scalar_parameter_control_flow_in_pre(coupling_cls, graph_kind):
     network = Network(Linear(), {name: coupling_cls(source="x", G=0.5)}, graph)
     f, config = prepare(network, Heun(), t0=0.0, t1=1.0, dt=DT)
     assert np.all(np.isfinite(np.asarray(f(config).ys)))
-    _, grads = _float_grads(f, config)
-    assert all(np.all(np.isfinite(np.asarray(g))) for g in grads)
+    _, grads = trajectory_vjp(f, config)
+    assert all(np.all(np.isfinite(np.asarray(g))) for g in grads.values())
 
 
 class _SharedCoeffs(DelayedLinearCoupling):
@@ -1001,7 +978,7 @@ def test_shared_coefficients_match_raw_history(size, monkeypatch):
         coupling = _SharedCoeffs(source="x", G=0.5, coeffs=jnp.linspace(0.6, 1.1, size))
         network = Network(Linear(gamma=-0.3), {"delayed": coupling}, graph)
         f, config = prepare(network, Heun(), t0=0.0, t1=3.0, dt=DT)
-        return _float_grads(f, config)
+        return trajectory_vjp(f, config)
 
     _assert_matches_raw_history(monkeypatch, run)
 

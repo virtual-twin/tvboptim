@@ -49,17 +49,20 @@ website:
           - file: network_dynamics/noise.qmd
           - file: network_dynamics/external_inputs.qmd
           - file: network_dynamics/solvers.qmd
+      - text: "Performance"
+        menu:
+          - file: network_dynamics/performance.qmd
+          - file: advanced/gradient_checkpointing.qmd
+          - file: advanced/buffer_strategies.qmd
+          - file: advanced/streaming_reductions.qmd
+          - file: advanced/coupling_freezing.qmd
       - text: "Advanced Topics"
         menu:
           - text: "UDEs 1: The Mechanics"
             file: advanced/equinox_ude.qmd
           - text: "UDEs 2: Modelling Decisions"
             file: advanced/neural_mass_ude.qmd
-          - file: advanced/buffer_strategies.qmd
-          - file: advanced/gradient_checkpointing.qmd
-          - file: advanced/streaming_reductions.qmd
           - file: advanced/custom_observations.qmd
-          - file: advanced/coupling_freezing.qmd
           - text: "Coupling 1: Surface Simulations"
             file: advanced/subspace_coupling.qmd
           - text: "Coupling 2: Short-Term Plasticity"
@@ -259,6 +262,9 @@ quartodoc:
         - Heun
         - RungeKutta4
         - BoundedSolver
+        - Autodiff
+        - DelayAdjoint
+        - GradientChoice
     - title: Prepare
       desc: The unified interface for preparing experiments and networks for simulation
       contents:

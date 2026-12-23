@@ -22,8 +22,9 @@ Try this notebook interactively:
 
 ## Introduction
 
-[Gradient Checkpointing](gradient_checkpointing.qmd) controls activation storage
-for the backward pass. A prepared observation addresses a separate forward
+[Gradient checkpointing](gradient_checkpointing.qmd) controls activation storage
+for the backward pass (see the [performance guide](../network_dynamics/performance.qmd)
+for an overview of all settings). A prepared observation addresses a separate forward
 cost: the full neural trajectory that a solver would otherwise return.
 
 If the raw trajectory fits in memory, prefer post-hoc observation: calling a

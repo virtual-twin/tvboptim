@@ -490,7 +490,7 @@ print(f"Mean activity: {observation_tvbo(state_tvbo):.4f}")
 
 ## Explore that across a parameter space
 
-We can use a `Space` to explore how parameters `J_N` (excitatory recurrence) and `a` (global coupling) affect the observation. We use the cache decorator to save computationally demanding operations. We also parallelize the exploration using the `ParallelExecution` class with `n_pmap = 8`, which is possible because we told JAX that our CPU has 8 devices - known as the pmap trick.
+We can use a `Space` to explore how parameters `J_N` (excitatory recurrence) and `a` (global coupling) affect the observation. We use the cache decorator to save computationally demanding operations. We also parallelize the exploration using the `ParallelExecution` class with `n_pmap = 8`, which is possible because we told JAX that our CPU has 8 devices - known as the pmap trick. See the [performance guide](../network_dynamics/performance.qmd#batching) for choosing `n_pmap` and `n_vmap`.
 
 ::: {.panel-tabset}
 

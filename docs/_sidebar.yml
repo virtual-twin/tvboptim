@@ -115,6 +115,9 @@ website:
         - reference/Heun.qmd
         - reference/RungeKutta4.qmd
         - reference/BoundedSolver.qmd
+        - reference/Autodiff.qmd
+        - reference/DelayAdjoint.qmd
+        - reference/GradientChoice.qmd
         section: Solvers
       section: Network Dynamics (Experimental)
     - contents:

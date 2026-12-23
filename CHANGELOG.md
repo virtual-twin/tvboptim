@@ -4,6 +4,25 @@ All notable changes to this project are documented here. The format is based
 on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Native solvers accept `gradient=Autodiff()` (default) or experimental
+  `gradient=DelayAdjoint()` for reverse-mode fitting with circular, rolling or
+  preallocated delay histories. Both work with gradient windows, checkpointed
+  blocks, streaming noise and blockwise observations including BOLD.
+  Inspect `model.gradient` for
+  the prepared method, accelerated couplings and fallback reason.
+- `DelayedDifferenceCoupling` declares `pre_source` and `pre_target`, so it
+  keeps the per-source path.
+
+### Changed
+
+- **Breaking** Native solver settings are read-only. To change the gradient
+  horizon, block size, stage evaluation or bounds, construct a new solver
+  and call `prepare` again. Existing prepared models keep their settings.
+
 ## [0.5.2] - 2026-12-21
 
 ### Added
