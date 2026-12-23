@@ -12,8 +12,8 @@ cache_root = os.path.join(os.path.abspath(""), "cache")
 cache_path = None
 caching = True
 
-# Marker for the stamped cache wrapper. Pickles without it are treated as legacy
-# (unstamped) payloads and loaded as-is for backward compatibility.
+# Marker for the stamped cache wrapper. Pickles without it are legacy (unstamped)
+# and recomputed, since they cannot be checked for staleness.
 _CACHE_FORMAT = 1
 
 
@@ -151,19 +151,16 @@ def cache(fname="", redo=False):
                     return compute_and_store()
                 return stored["payload"]
 
-            # Legacy unstamped pickle that loaded successfully: use as-is, but
-            # say so. Without a stamp there is nothing to check it against, so
-            # it survives library upgrades and edits to the decorated function
-            # that would invalidate a stamped cache. It can therefore hold
-            # results from source that no longer exists. Delete or rename it to
-            # force a recompute.
+            # Legacy unstamped pickle: nothing to check it against, so it may
+            # hold results from source or library versions that no longer
+            # exist. Treat it as stale; recomputing overwrites it with a
+            # stamped one.
             warnings.warn(
                 f"Cache '{fname}' has no environment stamp, so it cannot be "
-                f"checked for staleness and is being used as-is. It may predate "
-                f"the current source. Delete or rename {cache_file} to recompute.",
+                f"checked for staleness; recomputing.",
                 stacklevel=2,
             )
-            return stored
+            return compute_and_store()
 
         return wrapper
 

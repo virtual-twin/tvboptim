@@ -19,6 +19,10 @@ aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- `@cache` now recomputes pickles that carry no environment stamp instead of
+  loading them as-is. Such legacy pickles cannot be checked against the current
+  jax, tvboptim or function source, and could carry results from code that no
+  longer exists. The recompute overwrites them with stamped pickles.
 - **Breaking** Native solver settings are read-only. To change the gradient
   horizon, block size, stage evaluation or bounds, construct a new solver
   and call `prepare` again. Existing prepared models keep their settings.

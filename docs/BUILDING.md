@@ -75,8 +75,8 @@ the contributor's responsibility (step 5 above).
 The `@cache` decorator (`src/tvboptim/utils/caching.py`) is a **local authoring**
 convenience that pickles a function's result under `docs/**/cache/`. Those pickles are
 gitignored, not committed. The loader is defensive: if a pickle fails to load, or its
-recorded jax/tvboptim version or the function source has changed, it warns and
-recomputes instead of failing. If you want to force a rebuild, pass `redo=True` or
+recorded jax/tvboptim version or the function source has changed, or it predates
+the stamp entirely, it warns and recomputes instead of failing. If you want to force a rebuild, pass `redo=True` or
 delete the cache directory.
 
 If a render ever dies on an old committed pickle (for example
