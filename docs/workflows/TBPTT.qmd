@@ -26,17 +26,23 @@ Fitting resting-state functional connectivity (FC) needs **long** simulations:
 FC is a long-time covariance, so a stable estimate requires a long forward
 rollout. Differentiating through that rollout is an RNN backward pass, and its
 sensitivity grows like $\exp(T\,\lambda_{\max})$ over a window of length $T$, where
-$\lambda_{\max}$ is the largest Lyapunov exponent of the dynamics. While the network
-sits at a fixed point or a limit cycle ($\lambda_{\max} \le 0$) this is harmless. Once
-a control parameter pushes the network across a bifurcation into **chaos**
-($\lambda_{\max} > 0$), the same backward pass amplifies without bound and the gradient
-becomes numerically useless.
+$\lambda_{\max}$ is the largest Lyapunov exponent of the dynamics. Deep in the stable
+regime ($\lambda_{\max} < 0$) this is harmless. In **chaos** ($\lambda_{\max} > 0$) the
+backward pass amplifies without bound and the gradient becomes numerically useless,
+even though autodiff computes it exactly
+([Metz et al., 2021](https://arxiv.org/abs/2111.05803)).
+
+The trouble starts before chaos does. $\lambda_{\max}$ is a long-time average, and
+close to the transition a noisy network can pass through short stretches of local
+expansion while the average is still negative. A long rollout contains many such
+stretches, and a few of them are enough to dominate the gradient.
 
 This notebook makes that failure concrete on a Jansen-Rit whole-brain model,
-where the global coupling $G$ drives a bifurcation into chaos. On the stable side
-the exact autodiff (AD) gradient of an FC loss with respect to $G$ is correct,
-checked against a finite-difference ground truth and the measured Lyapunov
-exponent; past the bifurcation it flips sign and blows up. The fix is truncated
+where the global coupling $G$ drives a bifurcation into chaos. We compare the exact
+autodiff (AD) gradient of an FC loss with respect to $G$ to a finite-difference
+reference and to the measured Lyapunov exponent. The AD gradient is usable at low
+$G$, becomes unreliable as the network approaches chaos, and blows up from there on.
+The fix is truncated
 backpropagation through time (TBPTT), a single solver knob `grad_horizon` that
 keeps the long forward rollout but pulls the gradient back only through a fixed
 window. With it, optimizing $G$ to fit empirical FC stays on track where the full
@@ -62,18 +68,24 @@ except ImportError:
 #| echo: true
 import os
 
-# Mock host devices so the G-sweep can shard across pmap on CPU. Keep this modest:
-# each device runs a heavy reverse-mode AD sim and oversubscribing crashes the kernel.
-N_DEVICES = 4
-os.environ.setdefault(
-    "XLA_FLAGS", f"--xla_force_host_platform_device_count={N_DEVICES}"
-)
+import psutil
+
+# One logical CPU device per physical core, so parameter sweeps can use all
+# cores. JAX reads this when it starts, so set it before importing jax.
+# At most four here: each reverse-mode simulation needs a lot of memory.
+os.environ["JAX_NUM_CPU_DEVICES"] = str(min(4, psutil.cpu_count(logical=False) or 1))
+
+import jax
+
+# Simulations run at once: N_VMAP on each of N_PMAP devices.
+ON_GPU = jax.default_backend() == "gpu"
+N_PMAP = jax.local_device_count()
+N_VMAP = 4 if ON_GPU else 1  # lower this if memory runs out
 
 import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 from matplotlib.patches import FancyBboxPatch, FancyArrowPatch
-import jax
 import jax.numpy as jnp
 import equinox as eqx
 import optax
@@ -133,7 +145,7 @@ dangerous. The empirical FC is the optimization target.
 #| code-summary: "Model, connectivity, and solver setup"
 # Model constants (match the chaos regime used on the poster).
 A, MU, SIGMA, DT = 0.1, 0.08, 0.0316, 1.0
-G_LOW, G_HIGH, N_G = 0.0, 40.0, 80          # G sweep grid (divisible by N_DEVICES)
+G_LOW, G_HIGH, N_G = 0.0, 40.0, 80          # G sweep grid
 G_RANGE = np.linspace(G_LOW, G_HIGH, N_G)
 
 WARMUP_T = 20_000.0   # settle out the transient before any measurement (ms)
@@ -142,8 +154,6 @@ BOLD_PERIOD = 720.0   # BOLD sampling period (ms)
 BOLD_SKIP = 25        # BOLD samples dropped before FC
 LE_SEGMENT_T = 1_000.0  # Lyapunov segment length (ms)
 LE_N = 5                # Lyapunov rescaling steps
-
-assert N_G % N_DEVICES == 0, "N_G must be divisible by N_DEVICES for the pmap sweep"
 
 
 def build_network(weights, region_labels, G=8.0):
@@ -177,7 +187,7 @@ solve_le, config_le = prepare(network, Heun(), t1=LE_SEGMENT_T, dt=DT)
 bold = HRFBold(period=BOLD_PERIOD, voi=0, history=warm_res)
 ```
 
-## The Problem: the Exact Gradient Breaks at the Bifurcation
+## The Problem: the Exact Gradient Breaks Near Chaos
 
 The loss is the RMSE between the simulated FC and the empirical target. We sweep
 $G$ and, at each value, compute the exact reverse-mode AD gradient $dL/dG$, a
@@ -240,7 +250,9 @@ def compute_motivation():
     _, sweep_cfg = prepare(network, Heun(), t1=FC_T1, dt=DT)
     sweep_cfg.coupling[coupling_key].G = GridAxis(G_LOW, G_HIGH, N_G)
     space = Space(sweep_cfg, mode="product")
-    results = ParallelExecution(run_motivation, space, n_pmap=N_DEVICES).run()
+    results = ParallelExecution(
+        run_motivation, space, n_pmap=N_PMAP, n_vmap=N_VMAP
+    ).run()
     s = np.array([np.asarray(results[i]) for i in range(len(results))])
     return {
         "g": np.asarray(G_RANGE),
@@ -334,7 +346,7 @@ adia = compute_adiabatic()
 
 ```{python}
 #| label: fig-gradient-breaks
-#| fig-cap: "**The exact FC-loss gradient breaks at the chaos onset.** All three panels share the global-coupling axis $G$, with the chaotic band ($\\lambda_{\\max}>0$) shaded red. Top: the adiabatic bifurcation diagram. The shaded envelope is the oscillation amplitude of the pyramidal PSP $y_1 - y_2$ (the Jansen-Rit EEG observable; per-node temporal min/max averaged across the network) and the dotted line its mean, swept up ($G\\!\\uparrow$, solid) and back down ($G\\!\\downarrow$, dashed); the envelope is flat at the fixed point, opens at the limit cycle, and broadens into the chaotic band, with the up/down branches revealing any hysteresis. Middle: the FC-RMSE loss $L(G)$ (blue, left axis) and the top Lyapunov exponent $\\lambda_{\\max}$ (red, right axis), which crosses zero at the bifurcation into chaos. The loss optimum (blue dot) sits just below that boundary. Bottom: the gradient $dL/dG$. The seed-averaged finite-difference gradient (line + band) is the ground truth; the autodiff gradient (markers) is colored by how it compares: accurate (within 1%), correct direction, wrong sign, or numerically unstable (NaN/Inf). In the fixed-point and limit-cycle regime the AD gradient matches FD; once $G$ crosses the $\\lambda_{\\max}=0$ boundary it flips sign and blows up, while the finite-difference reference stays bounded. This is the failure truncation is built to avoid."
+#| fig-cap: "**The exact FC-loss gradient breaks before the chaos onset.** All three panels share the global-coupling axis $G$, with the chaotic band ($\\lambda_{\\max}>0$) shaded red. Top: the adiabatic bifurcation diagram. The shaded envelope is the oscillation amplitude of the pyramidal PSP $y_1 - y_2$ (the Jansen-Rit EEG observable; per-node temporal min/max averaged across the network) and the dotted line its mean, swept up ($G\\!\\uparrow$, solid) and back down ($G\\!\\downarrow$, dashed); the envelope is flat at the fixed point, opens at the limit cycle, and broadens into the chaotic band, with the up/down branches revealing any hysteresis. Middle: the FC-RMSE loss $L(G)$ (blue, left axis) and the top Lyapunov exponent $\\lambda_{\\max}$ (red, right axis), which crosses zero at the bifurcation into chaos. The loss optimum (blue dot) lies close to that boundary. Bottom: the gradient $dL/dG$. The seed-averaged finite-difference gradient (line + band) is the ground truth; the autodiff gradient (markers) is colored by how it compares: accurate (within 1%), correct direction, wrong sign, or numerically unstable (NaN/Inf). At low $G$ the AD gradient mostly agrees with FD in sign and size. It degrades well before the $\\lambda_{\\max}=0$ boundary, then grows by many orders of magnitude (markers clipped to the panel edge), while the finite-difference reference stays bounded. This is the failure truncation is built to avoid."
 #| code-fold: true
 #| code-summary: "Show plotting code"
 g = mot["g"]
@@ -628,7 +640,7 @@ final_fc = compute_final_fc()
 
 ```{python}
 #| label: fig-optim-trajectories
-#| fig-cap: "**Optimizing $G$ to fit FC, with and without truncation.** Top: each trajectory is one run; the y-axis is $G$ at each optimization step, points colored by the FC-RMSE they reached (lower is better). The dashed line is the $\\lambda_{max}=0$ boundary and the red band above it is the chaotic regime. The grey curve on the left is the $RMSE(G)$ profile from the sweep above, bulging right at the optimum. The full-AD run is driven by the unstable gradient into the chaotic band; the TBPTT ($W=100$) run descends on a stable, short-horizon gradient and settles near the RMSE optimum on the stable side. Bottom: the simulated FC at each run's optimized $G$ beside the empirical target. The TBPTT fit reproduces the target structure; the full-AD run, stranded in the chaotic band, does not."
+#| fig-cap: "**Optimizing $G$ to fit FC, with and without truncation.** Top: each trajectory is one run; the y-axis is $G$ at each optimization step, points colored by the FC-RMSE they reached (lower is better). The dashed line is the $\\lambda_{max}=0$ boundary and the red band above it is the chaotic regime. The grey curve on the left is the $RMSE(G)$ profile from the sweep above, bulging right at the optimum. Both runs start alike. As the full-AD run approaches the boundary its gradient becomes unreliable, and it falls back and stalls below the optimum. The TBPTT ($W=100$) run descends on a stable, short-horizon gradient and settles near the RMSE optimum. Bottom: the simulated FC at each run's optimized $G$ beside the empirical target. The TBPTT fit recovers part of the target structure; the stalled full-AD run does not."
 #| code-fold: true
 #| code-summary: "Show plotting code"
 ad_run, tb_run = runs["ad"], runs["tb"]
@@ -711,14 +723,16 @@ fig.colorbar(im, ax=fc_axes, label="FC", shrink=0.8)
 
 ## Interpretation and Practical Recipe
 
-- **The exact gradient is correct until the dynamics turn chaotic.** Below the
-  $\lambda_{\max}=0$ boundary the AD gradient agrees with the finite-difference
-  ground truth. Above it the AD gradient flips sign and diverges, so an optimizer
-  driven by it is pushed into the chaotic regime instead of toward the fit.
+- **The exact gradient fails before the dynamics turn chaotic.** At low $G$ the AD
+  gradient mostly agrees with the finite-difference reference. Closer to the
+  $\lambda_{\max}=0$ boundary, short bursts of local expansion already make it
+  unreliable, so a negative $\lambda_{\max}$ alone does not guarantee a usable
+  gradient. The optimizer then stalls before it reaches the fit: a single huge
+  gradient inflates Adam's running scale, and the steps that follow become tiny.
 - **Truncation restores a usable gradient.** Severing the carry gradient at the
   window boundary caps the backward horizon at $W\,dt$, so the runaway
   amplification never accumulates. The windowed run descends on a stable gradient
-  and settles near the FC optimum on the stable side.
+  and settles near the FC optimum.
 - **The window is a real hyperparameter.** A too-short window is blind to slow
   FC structure and biases toward fast timescales; a too-long window lets the
   chaotic amplification back in. Choose $W$ from the slowest timescale you need
@@ -754,6 +768,9 @@ Truncated backpropagation through time:
 
 Why the gradient horizon is finite (the $\exp(T\,\lambda_{\max})$ growth):
 
+- Metz, L., Freeman, C. D., Schoenholz, S. S., & Kachman, T. (2021). Gradients are
+  not all you need. *arXiv:2111.05803*. Why exact gradients through long, chaotic
+  rollouts can be useless for optimization.
 - Bengio, Y., Simard, P., & Frasconi, P. (1994). Learning long-term dependencies
   with gradient descent is difficult. *IEEE Transactions on Neural Networks*,
   5(2), 157-166.

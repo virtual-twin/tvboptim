@@ -55,17 +55,24 @@ except ImportError:
 #| echo: true
 import os
 from functools import partial
-cpu = True
-if cpu:
-    N = 8
-    os.environ['XLA_FLAGS'] = f'--xla_force_host_platform_device_count={N}'
+import psutil
+
+# One logical CPU device per physical core, so parameter sweeps can use all
+# cores. JAX reads this when it starts, so set it before importing jax.
+os.environ["JAX_NUM_CPU_DEVICES"] = str(psutil.cpu_count(logical=False) or 1)
+
+import jax
+
+# Simulations run at once: N_VMAP on each of N_PMAP devices.
+ON_GPU = jax.default_backend() == "gpu"
+N_PMAP = jax.local_device_count()
+N_VMAP = 32 if ON_GPU else 4  # lower this if memory runs out
 
 import copy
 import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.gridspec as gridspec
 from scipy.signal import spectrogram
-import jax
 import jax.numpy as jnp
 import optax
 
@@ -386,7 +393,7 @@ GA_PARAM_RANGES = {
     "a":          [-0.1,   0.01],
     "log10_sigma": [-2.0, -0.5],
 }
-GA_POP_SIZE = N * 1
+GA_POP_SIZE = 8
 GA_N_GEN = 40
 
 M1_SCALE = 9.0
@@ -402,11 +409,11 @@ class HopfGAProblem(Problem):
     Omega is *not* searched. Every region keeps its target natural frequency
     baked into `base_state` (via SupHopf), so the GA only varies the three
     global scalars. Each population is evaluated in parallel across
-    `n_devices` pmap shards. Per-evaluation metrics are appended to
+    `n_pmap` devices, `n_vmap` at once on each. Per-evaluation metrics are appended to
     `eval_log` so the caller can inspect them after the run.
     """
 
-    def __init__(self, base_state, n_devices, eval_log):
+    def __init__(self, base_state, n_pmap, n_vmap, eval_log):
         # Decision-variable bounds; column order is [G, a, log10(sigma)].
         xl = np.array([GA_PARAM_RANGES["G"][0],
                        GA_PARAM_RANGES["a"][0],
@@ -416,7 +423,8 @@ class HopfGAProblem(Problem):
                        GA_PARAM_RANGES["log10_sigma"][1]])
         super().__init__(n_var=3, n_obj=2, xl=xl, xu=xu)
         self.base_state = base_state
-        self.n_devices  = n_devices
+        self.n_pmap     = n_pmap
+        self.n_vmap     = n_vmap
         self.eval_log   = eval_log
 
     def _evaluate(self, X, out, *args, **kwargs):
@@ -434,7 +442,9 @@ class HopfGAProblem(Problem):
         # zip-mode walks the three DataAxes together (one config per row),
         # which is what we want for a flat population sweep.
         space     = Space(batch_state, mode="zip")
-        execution = ParallelExecution(ga_evaluate, space, n_pmap=self.n_devices)
+        execution = ParallelExecution(
+            ga_evaluate, space, n_pmap=self.n_pmap, n_vmap=self.n_vmap
+        )
         results   = execution.run()
 
         # Pack objectives + log every evaluation for the post-mortem plots.
@@ -474,7 +484,9 @@ def run_ga(pop_size=GA_POP_SIZE, n_gen=GA_N_GEN):
     hv_log   = []
 
     res = pymoo_minimize(
-        problem=HopfGAProblem(base_state=state, n_devices=N, eval_log=eval_log),
+        problem=HopfGAProblem(
+            base_state=state, n_pmap=N_PMAP, n_vmap=N_VMAP, eval_log=eval_log
+        ),
         algorithm=NSGA2(pop_size=pop_size),
         termination=("n_gen", n_gen),
         callback=_make_hv_callback(hv_log),
@@ -602,7 +614,9 @@ def run_parallel_pareto_opt():
     )
 
     space = Space(seed_state, mode="zip")
-    execution = ParallelExecution(optimize_from_seed, space, n_pmap=N)
+    execution = ParallelExecution(
+        optimize_from_seed, space, n_pmap=N_PMAP, n_vmap=N_VMAP
+    )
     results = execution.run()
 
     rows = [{

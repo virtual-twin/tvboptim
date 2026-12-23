@@ -58,10 +58,6 @@ We'll use a two-population Reduced Wong-Wang model with separate excitatory and 
 # Set up environment
 import os
 import time
-cpu = True
-if cpu:
-    N = 8
-    os.environ['XLA_FLAGS'] = f'--xla_force_host_platform_device_count={N}'
 
 # Import all required libraries
 import numpy as np

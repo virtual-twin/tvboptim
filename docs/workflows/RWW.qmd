@@ -52,16 +52,23 @@ The workflow includes:
 # Set up environment
 import os
 import time
-cpu = True
-if cpu:
-    N = 8
-    os.environ['XLA_FLAGS'] = f'--xla_force_host_platform_device_count={N}'
+import psutil
+
+# One logical CPU device per physical core, so parameter sweeps can use all
+# cores. JAX reads this when it starts, so set it before importing jax.
+os.environ["JAX_NUM_CPU_DEVICES"] = str(psutil.cpu_count(logical=False) or 1)
+
+import jax
+
+# Simulations run at once: N_VMAP on each of N_PMAP devices.
+ON_GPU = jax.default_backend() == "gpu"
+N_PMAP = jax.local_device_count()
+N_VMAP = 32 if ON_GPU else 4  # lower this if memory runs out
 
 # Import all required libraries
 import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.patheffects as path_effects
-import jax
 import jax.numpy as jnp
 import copy
 import optax
@@ -359,8 +366,8 @@ grid = Space(grid_state, mode="product")
 
 @cache("explore", redo=False)
 def explore():
-    # Parallel execution across 8 processes
-    exec = ParallelExecution(loss, grid, n_pmap=8)
+    # N_VMAP simulations at once on each of N_PMAP devices
+    exec = ParallelExecution(loss, grid, n_pmap=N_PMAP, n_vmap=N_VMAP)
     # Alternative: Sequential execution
     # exec = SequentialExecution(loss, grid)
     return exec.run()

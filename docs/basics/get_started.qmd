@@ -102,18 +102,23 @@ import os
 import time
 import copy
 
-# Mock devices to force JAX to parallelize on CPU (pmap trick)
-# This allows parallel execution even without multiple GPUs
-cpu = True
-if cpu:
-    N = 8  # Number of virtual devices to create
-    os.environ['XLA_FLAGS'] = f'--xla_force_host_platform_device_count={N}'
+import psutil
+
+# One logical CPU device per physical core, so parameter sweeps can use all
+# cores. JAX reads this when it starts, so set it before importing jax.
+os.environ["JAX_NUM_CPU_DEVICES"] = str(psutil.cpu_count(logical=False) or 1)
+
+import jax
+
+# Simulations run at once: N_VMAP on each of N_PMAP devices.
+ON_GPU = jax.default_backend() == "gpu"
+N_PMAP = jax.local_device_count()
+N_VMAP = 32 if ON_GPU else 4  # lower this if memory runs out
 
 # Import all required libraries
 from scipy import io
 import numpy as np
 import matplotlib.pyplot as plt
-import jax
 import jax.numpy as jnp
 import copy
 import optax  # JAX-based optimization library
@@ -490,7 +495,7 @@ print(f"Mean activity: {observation_tvbo(state_tvbo):.4f}")
 
 ## Explore that across a parameter space
 
-We can use a `Space` to explore how parameters `J_N` (excitatory recurrence) and `a` (global coupling) affect the observation. We use the cache decorator to save computationally demanding operations. We also parallelize the exploration using the `ParallelExecution` class with `n_pmap = 8`, which is possible because we told JAX that our CPU has 8 devices - known as the pmap trick. See the [performance guide](../network_dynamics/performance.qmd#batching) for choosing `n_pmap` and `n_vmap`.
+We can use a `Space` to explore how parameters `J_N` (excitatory recurrence) and `a` (global coupling) affect the observation. We use the cache decorator to save computationally demanding operations. We also run the exploration in parallel with `ParallelExecution`. On a CPU, the setup cell tells JAX to treat each physical core as its own device, so `n_pmap` can spread the simulations over all cores (the *pmap trick*). On a GPU, a larger `n_vmap` runs many simulations at once instead. See the [performance guide](../network_dynamics/performance.qmd#batching) for choosing `n_pmap` and `n_vmap`.
 
 ::: {.panel-tabset}
 
@@ -512,8 +517,8 @@ params_space = Space(exploration_state, mode="product")
 
 @cache("explore_tvboptim", redo = False)  # Cache results to avoid recomputation
 def explore():
-    # Use parallel execution with 8 virtual devices (pmap trick)
-    exec = ParallelExecution(observation, params_space, n_pmap=8)
+    # N_VMAP simulations at once on each of N_PMAP devices
+    exec = ParallelExecution(observation, params_space, n_pmap=N_PMAP, n_vmap=N_VMAP)
     return exec.run()
 
 # Run the exploration (or load from cache)
@@ -582,8 +587,8 @@ params_space_tvbo = Space(exploration_state_tvbo, mode="product")
 
 @cache("explore_tvbo", redo = False)  # Cache results to avoid recomputation
 def explore():
-    # Use parallel execution with 8 virtual devices (pmap trick)
-    exec = ParallelExecution(observation_tvbo, params_space_tvbo, n_pmap=8)
+    # N_VMAP simulations at once on each of N_PMAP devices
+    exec = ParallelExecution(observation_tvbo, params_space_tvbo, n_pmap=N_PMAP, n_vmap=N_VMAP)
     return exec.run()
 
 # Run the exploration (or load from cache)
